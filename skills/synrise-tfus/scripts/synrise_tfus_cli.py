@@ -35,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.4.0'
+__version__ = '3.4.1'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -1446,11 +1446,13 @@ def cmd_dataset_compiler(client: SynriseClient, args: argparse.Namespace) -> int
             srcs = res.get('sources') or res.get('simulations') or []
             print(f"[COMPILER SOURCES] count={len(srcs)}")
         return 0
-    body = {
+    body: dict[str, Any] = {
         'simulation_ids': [s.strip() for s in args.sim_ids.split(',') if s.strip()] if args.sim_ids else [],
         'recipe_id': args.recipe,
         'commercial_only': not args.include_noncommercial,
     }
+    if getattr(args, 'grid_size', None) is not None:
+        body['grid_size'] = int(args.grid_size)
     if args.action == 'preview':
         res = client.request_json('POST', '/api/v2/datasets/compiler/preview', json_body=body, timeout=60)
         if args.json:
@@ -1706,6 +1708,15 @@ def cmd_validate_dataset(client: SynriseClient, args: argparse.Namespace) -> int
     print(f'[DATASET VALIDATE] {verdict} | file={fname} ({len(raw)/1024:.1f} KB)')
     print(f"  Staging ID : {res.get('staging_id')} | solver={res.get('solver')} | freq={res.get('frequency_hz')} Hz | split={res.get('assigned_split')}")
     print(f"  Commercial : safe={comm_safe} | {res.get('license_message') or res.get('license')}")
+    p2 = res.get('physics_v2_audit') or {}
+    if p2:
+        print(
+            f"  Physics v2 : compliant={p2.get('compliant')} | mode={p2.get('interpolation_mode')} | "
+            f"isotropic={p2.get('isotropic_ok')} (ratio={p2.get('anisotropy_ratio')}) | "
+            f"spacing_mm={p2.get('spacing_zyx_mm')} | peak_pres={p2.get('peak_preservation_ratio')}"
+        )
+        if p2.get('missing_fields'):
+            print(f"  [V2 MISS]  : {', '.join(p2['missing_fields'])}")
     for err in res.get('errors') or []:
         print(f'  [ERR]      : {err}')
     for warn in res.get('warnings') or []:
@@ -2109,9 +2120,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_nav.add_argument('--out', default='')
     p_nav.set_defaults(func=cmd_nav_export)
 
-    p_dc = sub.add_parser('dataset-compiler', parents=[sub_common], help='Compile & export commercial-safe training datasets')
+    p_dc = sub.add_parser('dataset-compiler', parents=[sub_common], help='Compile & export commercial-safe training datasets (synrise-physics-3d-v2 / tfuscapes-3d / tusnet-2d)')
     p_dc.add_argument('action', choices=['sources', 'preview', 'export'])
-    p_dc.add_argument('--recipe', default='tfuscapes-3d')
+    p_dc.add_argument('--recipe', default='synrise-physics-3d-v2', choices=['synrise-physics-3d-v2', 'tfuscapes-3d', 'tusnet-2d'])
+    p_dc.add_argument('--grid-size', type=int, default=0, help='Grid size: 0 = native zero-interpolation (recommended for v2), or 128/192/224/256 isotropic pad')
     p_dc.add_argument('--sim-ids', default='', help='Comma-separated simulation IDs')
     p_dc.add_argument('--include-noncommercial', action='store_true', help='Include NC research data (never for commercial release)')
     p_dc.add_argument('--out', default='')
