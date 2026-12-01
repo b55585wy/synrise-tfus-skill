@@ -16,7 +16,8 @@ $SrcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 $Targets = @(
     (Join-Path $env:USERPROFILE '.agents\skills\synrise-tfus'),
-    (Join-Path $env:USERPROFILE '.claude\skills\synrise-tfus')
+    (Join-Path $env:USERPROFILE '.claude\skills\synrise-tfus'),
+    (Join-Path $env:USERPROFILE '.codex\skills\synrise-tfus')
 )
 
 foreach ($dst in $Targets) {

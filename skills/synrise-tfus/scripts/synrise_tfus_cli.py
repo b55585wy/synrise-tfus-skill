@@ -27,7 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.1.0'
+__version__ = '3.1.1'
 
 DEFAULT_SERVER = 'https://dev.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -953,31 +953,38 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument('--server', default=None, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
     ap.add_argument('--no-proxy', action='store_true', default=None, help='Bypass local HTTP/HTTPS proxy (recommended on corporate VPN/TUN)')
     ap.add_argument('--insecure', action='store_true', default=None, help='Skip TLS verification for internal self-signed certs')
-    ap.add_argument('--json', action='store_true', help='Output machine-readable JSON')
+    ap.add_argument('--json', action='store_true', default=False, help='Output machine-readable JSON')
+
+    # Allow global flags both BEFORE and AFTER any subcommand (e.g. `synrise-tfus login --server ...`)
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument('--server', default=argparse.SUPPRESS, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
+    sub_common.add_argument('--no-proxy', action='store_true', default=argparse.SUPPRESS, help='Bypass local HTTP/HTTPS proxy (recommended on corporate VPN/TUN)')
+    sub_common.add_argument('--insecure', action='store_true', default=argparse.SUPPRESS, help='Skip TLS verification for internal self-signed certs')
+    sub_common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Output machine-readable JSON')
 
     sub = ap.add_subparsers(dest='command', required=True)
 
-    p_login = sub.add_parser('login', help='Authenticate and store session cookie + CSRF token locally')
+    p_login = sub.add_parser('login', parents=[sub_common], help='Authenticate and store session cookie + CSRF token locally')
     p_login.add_argument('--username', default='', help='Workbench username (or env SYNRISE_TFUS_USER)')
     p_login.add_argument('--password', default='', help='Workbench password (or env SYNRISE_TFUS_PASS)')
     p_login.set_defaults(func=cmd_login)
 
-    p_who = sub.add_parser('whoami', help='Check active authenticated user session')
+    p_who = sub.add_parser('whoami', parents=[sub_common], help='Check active authenticated user session')
     p_who.set_defaults(func=cmd_whoami)
 
-    p_out = sub.add_parser('logout', help='Revoke session and delete local cookie cache')
+    p_out = sub.add_parser('logout', parents=[sub_common], help='Revoke session and delete local cookie cache')
     p_out.set_defaults(func=cmd_logout)
 
-    p_st = sub.add_parser('status', help='Show Workbench health, 35/35 CI status, and v3.0 physics-exact benchmarks')
+    p_st = sub.add_parser('status', parents=[sub_common], help='Show Workbench health, 35/35 CI status, and v3.0 physics-exact benchmarks')
     p_st.set_defaults(func=cmd_status)
 
-    p_dcm = sub.add_parser('dicom-ingest', help='Upload hospital DICOM .zip (or --sample) for server-side PHI de-id')
+    p_dcm = sub.add_parser('dicom-ingest', parents=[sub_common], help='Upload hospital DICOM .zip (or --sample) for server-side PHI de-id')
     p_dcm.add_argument('--zip', default='', help='Path to local hospital DICOM .zip archive')
     p_dcm.add_argument('--sample', action='store_true', help='Fetch built-in synthetic hospital DICOM sample and ingest it')
     p_dcm.add_argument('--save-sample', default='', help='Optional local path to save downloaded sample .zip')
     p_dcm.set_defaults(func=cmd_dicom_ingest)
 
-    p_plan = sub.add_parser('plan', help='Run end-to-end clinical GPU acoustic planning pipeline')
+    p_plan = sub.add_parser('plan', parents=[sub_common], help='Run end-to-end clinical GPU acoustic planning pipeline')
     p_plan.add_argument('--target', default='vim_thalamus', help='Anatomical target ID (e.g. vim_thalamus, gpi, stn, dACC, hippocampus)')
     p_plan.add_argument('--freq-khz', type=float, default=500.0, help='Ultrasound frequency in kHz (250, 500, 650)')
     p_plan.add_argument('--dicom-id', default='', help='Uploaded hospital DICOM intake_id (dcm-...)')
@@ -993,7 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument('--out-dir', default='', help='Local directory to save JSON, dossier HTML, drive CSV, and PNGs')
     p_plan.set_defaults(func=cmd_plan)
 
-    p_pa = sub.add_parser('phased-array', help='Run standalone GPU Differentiable CBS 64/128/256-ch phased-array optimizer')
+    p_pa = sub.add_parser('phased-array', parents=[sub_common], help='Run standalone GPU Differentiable CBS 64/128/256-ch phased-array optimizer')
     p_pa.add_argument('--n-elements', type=int, default=128, choices=[64, 128, 256])
     p_pa.add_argument('--freq-khz', type=float, default=500.0)
     p_pa.add_argument('--dicom-id', default='')
@@ -1004,7 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument('--out-dir', default='', help='Local directory to save drive CSV, transducer JSON, and comparison PNG')
     p_pa.set_defaults(func=cmd_phased_array)
 
-    p_kw = sub.add_parser('kwave-verify', help='Run on-demand 3D k-Wave CUDA v1.3 independent physics verification')
+    p_kw = sub.add_parser('kwave-verify', parents=[sub_common], help='Run on-demand 3D k-Wave CUDA v1.3 independent physics verification')
     p_kw.add_argument('--freq-khz', type=float, default=500.0)
     p_kw.add_argument('--dicom-id', default='')
     p_kw.add_argument('--case-id', default='')
@@ -1012,7 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_kw.add_argument('--out-dir', default='', help='Local directory to save metrics JSON and verification slice PNG')
     p_kw.set_defaults(func=cmd_kwave_verify)
 
-    p_cb = sub.add_parser('casebooks', help='List casebooks, export hospital dossier HTML, or record dual-role sign-off')
+    p_cb = sub.add_parser('casebooks', parents=[sub_common], help='List casebooks, export hospital dossier HTML, or record dual-role sign-off')
     p_cb.add_argument('action', choices=['list', 'dossier', 'signoff'])
     p_cb.add_argument('--casebook-id', default='')
     p_cb.add_argument('--role', default='clinician', choices=['clinician', 'physicist'])
@@ -1022,11 +1029,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cb.add_argument('--limit', type=int, default=15)
     p_cb.set_defaults(func=cmd_casebooks)
 
-    p_lb = sub.add_parser('leaderboard', help='Display multi-model benchmark leaderboard')
+    p_lb = sub.add_parser('leaderboard', parents=[sub_common], help='Display multi-model benchmark leaderboard')
     p_lb.add_argument('--cohort', default='', help='Filter by cohort_id (e.g. babelbrain-local, tfuscapes-3d, tusnet-2d)')
     p_lb.set_defaults(func=cmd_leaderboard)
 
-    p_sub = sub.add_parser('submit-model', help='Pack local .npy/.npz predictions to FP16 .npz and inspect/commit to leaderboard')
+    p_sub = sub.add_parser('submit-model', parents=[sub_common], help='Pack local .npy/.npz predictions to FP16 .npz and inspect/commit to leaderboard')
     p_sub.add_argument('--dir', required=True, help='Directory containing .npy/.npz prediction volumes')
     p_sub.add_argument('--cohort', required=True, choices=['babelbrain-local', 'tfuscapes-3d', 'tusnet-2d'])
     p_sub.add_argument('--name', required=True, help='Model display name')
@@ -1042,7 +1049,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sub.add_argument('--commit', action='store_true', help='Actually commit to leaderboard (omit for safe /inspect dry-run)')
     p_sub.set_defaults(func=cmd_submit_model)
 
-    p_samd = sub.add_parser('samd-export', help='Download IEC 62304 / YY/T 0664 SaMD DHF zip and verify SHA-256 manifest')
+    p_samd = sub.add_parser('samd-export', parents=[sub_common], help='Download IEC 62304 / YY/T 0664 SaMD DHF zip and verify SHA-256 manifest')
     p_samd.add_argument('--out', default='synrise_samd_dhf_bundle.zip', help='Output .zip path')
     p_samd.set_defaults(func=cmd_samd_export)
 

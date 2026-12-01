@@ -6,6 +6,7 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGETS=(
   "${HOME}/.agents/skills/synrise-tfus"
   "${HOME}/.claude/skills/synrise-tfus"
+  "${HOME}/.codex/skills/synrise-tfus"
 )
 
 for dst in "${TARGETS[@]}"; do
