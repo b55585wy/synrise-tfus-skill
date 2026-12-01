@@ -33,7 +33,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.1.3'
+__version__ = '3.2.0'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -1164,6 +1164,102 @@ def cmd_samd_export(client: SynriseClient, args: argparse.Namespace) -> int:
     return 0 if not mismatches else 2
 
 
+def cmd_hardware_export(client: SynriseClient, args: argparse.Namespace) -> int:
+    q = urllib.parse.urlencode({'job_id': args.job_id, 'vendor': args.vendor, 'hv_vpp': args.hv_vpp})
+    _, hdrs, raw = client.request_raw('GET', f'/api/v2/clinical/hardware/drive-export?{q}', timeout=60)
+    ext = 'csv' if args.vendor in ('synrise_fpga', 'csv') else 'json'
+    out_p = Path(args.out or f'{args.job_id}-{args.vendor}.{ext}')
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()[:16]
+    out = {'ok': True, 'job_id': args.job_id, 'vendor': args.vendor, 'path': str(out_p), 'bytes': len(raw), 'sha256': sha}
+    if args.json:
+        _emit(out, True)
+    else:
+        print(f"[HARDWARE EXPORT OK] {args.vendor} -> {out_p} ({len(raw)/1024:.1f} KB, sha256={sha})")
+    return 0
+
+
+def cmd_hydrophone_calibrate(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.scan_csv:
+        p = Path(args.scan_csv)
+        if not p.is_file():
+            raise SystemExit(f'[ERROR] Scan CSV not found: {p}')
+        boundary = f'----SynriseBoundary{uuid.uuid4().hex}'
+        fields = {
+            'job_id': args.job_id,
+            'target_peak_mpa': str(args.target_mpa),
+            'water_temp_c': str(args.water_temp_c),
+            'hydrophone_sn': args.hydrophone_sn,
+        }
+        parts: list[bytes] = []
+        for k, v in fields.items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode('utf-8'))
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="scan_csv"; filename="{p.name}"\r\n'
+            f'Content-Type: text/csv\r\n\r\n'.encode('utf-8')
+        )
+        parts.append(p.read_bytes())
+        parts.append(f'\r\n--{boundary}--\r\n'.encode('utf-8'))
+        res = client.request_json(
+            'POST',
+            '/api/v2/clinical/hardware/closed-loop-calibrate',
+            raw_body=b''.join(parts),
+            content_type=f'multipart/form-data; boundary={boundary}',
+            timeout=90,
+        )
+    else:
+        payload: dict[str, Any] = {
+            'job_id': args.job_id,
+            'target_peak_mpa': float(args.target_mpa),
+            'water_temp_c': float(args.water_temp_c),
+            'hydrophone_sn': args.hydrophone_sn,
+        }
+        if args.measured_mpa is not None:
+            payload['measured_peak_mpa'] = float(args.measured_mpa)
+        if args.shift_mm:
+            vals = [float(x) for x in args.shift_mm.split(',')]
+            if len(vals) != 3:
+                raise SystemExit('[ERROR] --shift-mm must be dx,dy,dz (e.g. 0.4,-0.3,1.4)')
+            payload['shift_xyz_mm'] = vals
+        res = client.request_json('POST', '/api/v2/clinical/hardware/closed-loop-calibrate', json_body=payload, timeout=90)
+
+    saved: list[str] = []
+    cal_id = res.get('cal_id')
+    if args.out_dir and cal_id:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        for v, ext in (('synrise_fpga', 'csv'), ('verasonics', 'json'), ('sonic_tpo', 'json')):
+            q = urllib.parse.urlencode({'job_id': cal_id, 'vendor': v})
+            _, _, raw = client.request_raw('GET', f'/api/v2/clinical/hardware/drive-export?{q}', timeout=60)
+            fp = od / f'{cal_id}_{v}.{ext}'
+            fp.write_bytes(raw)
+            saved.append(str(fp))
+        _, _, cert_html = client.request_raw(
+            'GET', f'/api/v2/clinical/hardware/calibration-cert.html?cal_id={urllib.parse.quote(str(cal_id))}', timeout=60
+        )
+        cp = od / f'{cal_id}_certificate.html'
+        cp.write_bytes(cert_html)
+        saved.append(str(cp))
+
+    if args.json:
+        _emit({**res, 'saved_files': saved}, True)
+        return 0
+    m = res.get('metrics') or {}
+    print(f"[CLOSED-LOOP CAL OK] cal_id={cal_id} (from {res.get('source_job_id')}) | verdict={m.get('verdict')}")
+    print(
+        f"  Focus    : {m.get('pre_shift_norm_mm')} mm -> residual {m.get('post_predicted_residual_mm')} mm "
+        f"(mean |dphi|={m.get('mean_abs_phase_corr_deg')} deg)"
+    )
+    print(
+        f"  Pressure : meas={m.get('measured_peak_mpa')} MPa | gain={m.get('applied_amp_gain_factor')}x "
+        f"(clamped={m.get('safety_clamped')}) -> post={m.get('predicted_post_peak_mpa')} MPa (MI={m.get('predicted_post_mi')})"
+    )
+    for sf in saved:
+        print(f'  Saved    : {sf}')
+    return 0
+
+
 # =============================================================================
 # CLI Parser
 # =============================================================================
@@ -1278,6 +1374,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_samd = sub.add_parser('samd-export', parents=[sub_common], help='Download IEC 62304 / YY/T 0664 SaMD DHF zip and verify SHA-256 manifest')
     p_samd.add_argument('--out', default='synrise_samd_dhf_bundle.zip', help='Output .zip path')
     p_samd.set_defaults(func=cmd_samd_export)
+
+    p_hw = sub.add_parser('hardware-export', parents=[sub_common], help='Export 128/256-ch phased-array drive protocol (Synrise FPGA / Verasonics / Sonic TPO / CSV)')
+    p_hw.add_argument('--job-id', required=True, help='Phased-array job_id (dcbs-...) or calibrated revision (cal-...)')
+    p_hw.add_argument('--vendor', default='synrise_fpga', choices=['synrise_fpga', 'verasonics', 'sonic_tpo', 'csv'])
+    p_hw.add_argument('--hv-vpp', type=float, default=48.0, help='Nominal peak-to-peak rail voltage (clamped safely)')
+    p_hw.add_argument('--out', default='', help='Local output file path')
+    p_hw.set_defaults(func=cmd_hardware_export)
+
+    p_hc = sub.add_parser('hydrophone-calibrate', parents=[sub_common], help='Close water-tank hydrophone loop: back-fill 3D phase steering & FDA-clamped amplitude gain')
+    p_hc.add_argument('--job-id', required=True, help='Phased-array job_id (dcbs-...) to calibrate')
+    p_hc.add_argument('--scan-csv', default='', help='Optional water-tank hydrophone scan CSV (x_mm,y_mm,z_mm,pressure_mpa)')
+    p_hc.add_argument('--measured-mpa', type=float, default=None, help='Measured peak pressure in MPa (if not using --scan-csv)')
+    p_hc.add_argument('--target-mpa', type=float, default=0.65, help='Planned target peak pressure in MPa')
+    p_hc.add_argument('--shift-mm', default='', help='Measured 3D focal offset dx,dy,dz in mm (e.g. 0.4,-0.3,1.4)')
+    p_hc.add_argument('--water-temp-c', type=float, default=22.0, help='Water tank temperature in C')
+    p_hc.add_argument('--hydrophone-sn', default='Onda-HGL-0200', help='Hydrophone model / serial number')
+    p_hc.add_argument('--out-dir', default='', help='Save calibrated FPGA/Verasonics/Sonic files + HTML bench certificate')
+    p_hc.set_defaults(func=cmd_hydrophone_calibrate)
 
     return ap
 

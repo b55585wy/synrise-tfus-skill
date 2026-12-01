@@ -109,7 +109,24 @@ python <cli> casebooks signoff --casebook-id <cb-...> --role physicist --status 
 ```
 Never execute `signoff` without explicit user confirmation (it writes to the clinical audit ledger).
 
-### 8. Export IEC 62304 / YY/T 0664 SaMD DHF Bundle
+### 8. Hardware 128-Ch Protocol Export & Water-Tank Hydrophone Closed-Loop Calibration (v3.2)
+Export phased-array phases/delays to physical hardware controllers (Synrise 128-ch FPGA register table with CRC-16, Verasonics Vantage TX JSON + MATLAB snippet, or Sonic Concepts TPO):
+```bash
+python <cli> hardware-export --job-id <dcbs-...> --vendor synrise_fpga --out ./fpga_regs.csv
+python <cli> hardware-export --job-id <dcbs-...> --vendor verasonics --out ./verasonics_tx.json
+```
+Close the water-tank hydrophone measurement loop (analytical 3D steering phase compensation + FDA-clamped amplitude gain back-fill + printable bench certificate):
+```bash
+python <cli> hydrophone-calibrate \
+  --job-id <dcbs-...> \
+  --scan-csv ./water_tank_scan.csv \
+  --target-mpa 0.65 \
+  --water-temp-c 22.0 \
+  --out-dir ./calibrated_hw \
+  --json
+```
+
+### 9. Export IEC 62304 / YY/T 0664 SaMD DHF Bundle
 ```bash
 python <cli> samd-export --out ./synrise_samd_dhf.zip --json
 ```
