@@ -25,6 +25,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,7 +34,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.2.0'
+__version__ = '3.3.0'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -1260,6 +1261,379 @@ def cmd_hydrophone_calibrate(client: SynriseClient, args: argparse.Namespace) ->
     return 0
 
 
+def _multipart_form(fields: dict[str, str], files: list[tuple[str, str, bytes, str]]) -> tuple[bytes, str]:
+    b = f'----SynriseBoundary{uuid.uuid4().hex}'
+    parts: list[bytes] = []
+    for k, v in fields.items():
+        if v is None or v == '':
+            continue
+        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode('utf-8'))
+    for ffield, fname, fbytes, ctype in files:
+        parts.append(
+            f'--{b}\r\nContent-Disposition: form-data; name="{ffield}"; filename="{fname}"\r\n'
+            f'Content-Type: {ctype}\r\n\r\n'.encode('utf-8')
+        )
+        parts.append(fbytes)
+        parts.append(b'\r\n')
+    parts.append(f'--{b}--\r\n'.encode('utf-8'))
+    return b''.join(parts), f'multipart/form-data; boundary={b}'
+
+
+def cmd_mri_sct(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'status':
+        res = client.request_json('GET', '/api/v2/clinical/mri-sct/status', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[MRI->sCT STATUS] ready={res.get('ready')} | samples={len(res.get('samples') or [])} | ood_guard={res.get('ood_guard')}")
+        return 0
+
+    fields = {'sample_id': args.sample_id or ''}
+    files: list[tuple[str, str, bytes, str]] = []
+    if args.mr_file:
+        p = Path(args.mr_file)
+        if not p.is_file():
+            raise SystemExit(f'[ERROR] MRI file not found: {p}')
+        files.append(('mr_file', p.name, p.read_bytes(), 'application/gzip'))
+    body, ctype = _multipart_form(fields, files)
+    res = client.request_json('POST', '/api/v2/clinical/mri-sct/run', raw_body=body, content_type=ctype, timeout=180)
+    saved: list[str] = []
+    jid = res.get('job_id') or res.get('sct_job_id')
+    if args.out_dir and jid:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        try:
+            _, _, nii_raw = client.request_raw('GET', f'/api/v2/clinical/mri-sct/download?job_id={urllib.parse.quote(str(jid))}', timeout=120)
+            np_out = od / f'{jid}_sct.nii.gz'
+            np_out.write_bytes(nii_raw)
+            saved.append(str(np_out))
+        except SystemExit:
+            pass
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        compact['saved_files'] = saved
+        _emit(compact, True)
+        return 0
+    ood = res.get('ood_gate') or res.get('ood') or {}
+    print(f"[MRI->sCT OK] job_id={jid} | ood={ood.get('status') or ood.get('verdict')} | metrics={json.dumps(res.get('metrics') or {}, ensure_ascii=False)[:180]}")
+    for sf in saved:
+        print(f'  Saved : {sf}')
+    return 0
+
+
+def cmd_screen_window(client: SynriseClient, args: argparse.Namespace) -> int:
+    fields = {
+        'case_id': args.case_id or '',
+        'sct_job_id': args.sct_job_id or '',
+        'duty_cycle': str(args.duty_cycle),
+        'sonication_s': str(args.sonication_s),
+        'target_pressure_mpa': str(args.target_mpa),
+        'skull_limit_mpa': str(args.skull_limit_mpa),
+    }
+    files: list[tuple[str, str, bytes, str]] = []
+    if args.ct_file:
+        p = Path(args.ct_file)
+        if not p.is_file():
+            raise SystemExit(f'[ERROR] CT file not found: {p}')
+        files.append(('ct_file', p.name, p.read_bytes(), 'application/gzip'))
+    body, ctype = _multipart_form(fields, files)
+    res = client.request_json('POST', '/api/v2/clinical/screen-window', raw_body=body, content_type=ctype, timeout=120)
+    saved = ''
+    rid = res.get('report_id')
+    if args.out_html and rid:
+        _, _, hraw = client.request_raw('GET', f'/api/v2/clinical/report.html?report_id={urllib.parse.quote(str(rid))}', timeout=60)
+        hp = Path(args.out_html)
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        hp.write_bytes(hraw)
+        saved = str(hp)
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        compact['saved_html'] = saved
+        _emit(compact, True)
+        return 0
+    print(f"[WINDOW SCREEN OK] report_id={rid} | verdict={res.get('verdict') or (res.get('summary') or {}).get('verdict')} | sdr={res.get('sdr') or (res.get('skull_metrics') or {}).get('sdr')}")
+    if saved:
+        print(f'  Report : {saved}')
+    return 0
+
+
+def cmd_cohort_screen(client: SynriseClient, args: argparse.Namespace) -> int:
+    res = client.request_json('POST', '/api/v2/clinical/cohort/screen', json_body={'max_cases': int(args.max_cases)}, timeout=180)
+    saved: list[str] = []
+    cid = res.get('cohort_id')
+    if args.out_dir and cid:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        for fmt in ('csv', 'html'):
+            _, _, raw = client.request_raw('GET', f'/api/v2/clinical/cohort/report.{fmt}?cohort_id={urllib.parse.quote(str(cid))}', timeout=60)
+            fp = od / f'{cid}_cohort.{fmt}'
+            fp.write_bytes(raw)
+            saved.append(str(fp))
+    if args.json:
+        _emit({**res, 'saved_files': saved}, True)
+        return 0
+    s = res.get('summary') or {}
+    print(f"[COHORT SCREEN OK] cohort_id={cid} | total={s.get('total') or len(res.get('rows') or [])} | favorable={s.get('favorable')} | borderline={s.get('borderline')}")
+    for sf in saved:
+        print(f'  Saved : {sf}')
+    return 0
+
+
+def cmd_bioheat(client: SynriseClient, args: argparse.Namespace) -> int:
+    case_id = args.case_id
+    if not case_id and not args.plan_id:
+        cases = (client.request_json('GET', '/api/v2/clinical/cases', timeout=20).get('cases') or [])
+        if cases:
+            case_id = str(cases[0].get('id') or '')
+    if args.optimize_fda:
+        payload: dict[str, Any] = {
+            'frequency_hz': float(args.freq_khz) * 1000.0,
+            'target_brain_mpa': float(args.target_mpa),
+            'n_trains': int(args.n_trains),
+            'cool_s': float(args.cool_s),
+        }
+        if args.plan_id:
+            payload['plan_id'] = args.plan_id
+        if case_id:
+            payload['case_id'] = case_id
+        res = client.request_json('POST', '/api/v2/clinical/safety/optimize-protocol', json_body=payload, timeout=90)
+        if args.json:
+            _emit({k: v for k, v in res.items() if not k.endswith('_b64')}, True)
+        else:
+            print(f"[FDA SAFETY OPT OK] overall={res.get('overall') or (res.get('fda_itrusst_matrix') or {}).get('overall')}")
+        return 0
+
+    payload = {
+        'frequency_hz': float(args.freq_khz) * 1000.0,
+        'duty_cycle': float(args.duty_cycle),
+        'on_s': float(args.on_s),
+        'cool_s': float(args.cool_s),
+        'n_trains': int(args.n_trains),
+    }
+    if args.plan_id:
+        payload['plan_id'] = args.plan_id
+    if case_id:
+        payload['case_id'] = case_id
+    res = client.request_json('POST', '/api/v2/clinical/bioheat3d/run', json_body=payload, timeout=120)
+    if args.json:
+        _emit({k: v for k, v in res.items() if not k.endswith('_b64')}, True)
+        return 0
+    m = res.get('metrics') or {}
+    print(f"[BIOHEAT 3D OK] dT_skull={m.get('skull_peak_dt_c') or m.get('max_skull_dt_c')} C | dT_brain={m.get('brain_peak_dt_c') or m.get('max_brain_dt_c')} C | cem43={m.get('cem43_max_min')}")
+    return 0
+
+
+def cmd_nav_export(client: SynriseClient, args: argparse.Namespace) -> int:
+    q = urllib.parse.urlencode({'plan_id': args.plan_id, 'vendor': args.vendor})
+    _, hdrs, raw = client.request_raw('GET', f'/api/v2/clinical/navigation/export?{q}', timeout=60)
+    out_p = Path(args.out or f'{args.plan_id}_{args.vendor}_nav.txt')
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+    if args.json:
+        _emit({'ok': True, 'plan_id': args.plan_id, 'vendor': args.vendor, 'path': str(out_p), 'bytes': len(raw)}, True)
+    else:
+        print(f"[NAV EXPORT OK] vendor={args.vendor} -> {out_p} ({len(raw)/1024:.1f} KB)")
+    return 0
+
+
+def cmd_dataset_compiler(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'sources':
+        res = client.request_json('GET', '/api/v2/datasets/compiler/sources', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            srcs = res.get('sources') or res.get('simulations') or []
+            print(f"[COMPILER SOURCES] count={len(srcs)}")
+        return 0
+    body = {
+        'simulation_ids': [s.strip() for s in args.sim_ids.split(',') if s.strip()] if args.sim_ids else [],
+        'recipe_id': args.recipe,
+        'commercial_only': not args.include_noncommercial,
+    }
+    if args.action == 'preview':
+        res = client.request_json('POST', '/api/v2/datasets/compiler/preview', json_body=body, timeout=60)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[COMPILER PREVIEW] recipe={args.recipe} | commercial_only={body['commercial_only']} | {json.dumps(res, ensure_ascii=False)[:220]}")
+        return 0
+    _, _, raw = client.request_raw('POST', '/api/v2/datasets/compiler/export.zip', json_body=body, timeout=180)
+    out_p = Path(args.out or f'synrise_compiled_{args.recipe}.zip')
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+    if args.json:
+        _emit({'ok': True, 'path': str(out_p), 'bytes': len(raw)}, True)
+    else:
+        print(f"[COMPILER EXPORT OK] {out_p} ({len(raw)/1024:.1f} KB)")
+    return 0
+
+
+def cmd_mlflow(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'sync':
+        res = client.request_json('POST', '/api/v2/mlflow/sync', timeout=90)
+    else:
+        res = client.request_json('GET', '/api/v2/mlflow/status', timeout=30)
+    if args.json:
+        _emit(res, True)
+    else:
+        c = res.get('counts') or {}
+        print(f"[MLFLOW {args.action.upper()}] synced={c.get('synced')}/{c.get('total')} | pending={c.get('pending')} | last_sync={res.get('last_sync_utc')}")
+    return 0
+
+
+def cmd_cross_solver(client: SynriseClient, args: argparse.Namespace) -> int:
+    res = client.request_json('GET', '/api/v2/benchmark/cross-solver', timeout=30)
+    saved: list[str] = []
+    if args.out_dir:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        _, _, hraw = client.request_raw('GET', '/api/v2/benchmark/cross-solver/report.html', timeout=60)
+        hp = od / 'cross_solver_vv_report.html'
+        hp.write_bytes(hraw)
+        saved.append(str(hp))
+    if args.json:
+        _emit({**res, 'saved_files': saved}, True)
+    else:
+        print(f"[CROSS-SOLVER] {json.dumps({k: v for k, v in res.items() if k != 'cases'}, ensure_ascii=False)[:260]}")
+        for sf in saved:
+            print(f'  Saved : {sf}')
+    return 0
+
+
+def cmd_audit_log(client: SynriseClient, args: argparse.Namespace) -> int:
+    _, _, raw = client.request_raw('GET', '/api/v2/clinical/audit-log.csv', timeout=60)
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+    if args.json:
+        _emit({'ok': True, 'path': str(out_p), 'bytes': len(raw)}, True)
+    else:
+        print(f"[AUDIT LOG SAVED] {out_p} ({len(raw)/1024:.1f} KB)")
+    return 0
+
+
+def cmd_train(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'catalog':
+        res = client.request_json('GET', '/api/v2/multimodal/catalog', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print('=== Multimodal Training Blueprints ===')
+            for bp in res.get('training_blueprints') or []:
+                print(f"  - {bp['id']:<28} | {bp['title']} | metric={bp['primary_metric']}")
+        return 0
+    if args.action == 'list':
+        res = client.request_json('GET', '/api/v2/multimodal/train/jobs', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            jobs = res.get('jobs') or []
+            print(f'=== Multimodal GPU Training Jobs ({len(jobs)}) ===')
+            for j in jobs[:15]:
+                print(f"  {j.get('job_id')} | {j.get('blueprint'):<26} | {j.get('status'):<10} | ep={j.get('epoch')}/{j.get('total_epochs')} | best={j.get('best_metric')} | {j.get('device')}")
+        return 0
+    if args.action == 'status':
+        if not args.job_id:
+            raise SystemExit('[ERROR] --job-id is required for `train status`.')
+        res = client.request_json('GET', f'/api/v2/multimodal/train/jobs/{urllib.parse.quote(args.job_id)}', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[TRAIN {res.get('status','').upper()}] {res.get('job_id')} | {res.get('blueprint')} | ep={res.get('epoch')}/{res.get('total_epochs')} | best={res.get('best_metric')} ({res.get('metric_name')}) | {res.get('device')}")
+        return 0
+    if args.action == 'cancel':
+        if not args.job_id:
+            raise SystemExit('[ERROR] --job-id is required for `train cancel`.')
+        res = client.request_json('POST', f'/api/v2/multimodal/train/jobs/{urllib.parse.quote(args.job_id)}/cancel', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[TRAIN CANCELLED] {res.get('job_id')} -> status={res.get('status')}")
+        return 0
+
+    # start
+    payload = {
+        'blueprint': args.blueprint,
+        'name': args.name or '',
+        'epochs': int(args.epochs),
+        'lr': float(args.lr),
+        'seed': int(args.seed),
+        'dataset_tier': args.dataset_tier,
+        'allow_noncommercial_research': bool(args.allow_noncommercial_research),
+    }
+    res = client.request_json('POST', '/api/v2/multimodal/train/start', json_body=payload, timeout=60)
+    jid = res.get('job_id')
+    if args.wait and jid:
+        for _ in range(120):
+            time.sleep(1.5)
+            res = client.request_json('GET', f'/api/v2/multimodal/train/jobs/{urllib.parse.quote(str(jid))}', timeout=30)
+            if res.get('status') in ('completed', 'failed', 'cancelled'):
+                break
+    if args.json:
+        _emit(res, True)
+    else:
+        print(f"[TRAIN {str(res.get('status')).upper()}] job_id={jid} | blueprint={res.get('blueprint')} | ep={res.get('epoch')}/{res.get('total_epochs')} | best={res.get('best_metric')} | device={res.get('device')} | elapsed={res.get('elapsed_seconds')}s")
+    return 0
+
+
+def cmd_signal_analyze(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.csv:
+        p = Path(args.csv)
+        if not p.is_file():
+            raise SystemExit(f'[ERROR] Signal CSV not found: {p}')
+        fields = {
+            'modality': args.modality,
+            'casebook_id': args.casebook_id or '',
+            'acoustic_peak_mpa': str(args.acoustic_mpa),
+            'acoustic_ispta_mw_cm2': str(args.ispta),
+            'sim_dt_c': str(args.sim_dt_c),
+            'fs_hz': str(args.fs_hz),
+        }
+        body, ctype = _multipart_form(fields, [('signal_csv', p.name, p.read_bytes(), 'text/csv')])
+        res = client.request_json('POST', '/api/v2/multimodal/signals/analyze', raw_body=body, content_type=ctype, timeout=90)
+    else:
+        payload: dict[str, Any] = {
+            'modality': args.modality,
+            'casebook_id': args.casebook_id or '',
+            'acoustic_peak_mpa': float(args.acoustic_mpa),
+            'acoustic_ispta_mw_cm2': float(args.ispta),
+            'sim_dt_c': float(args.sim_dt_c),
+            'fs_hz': float(args.fs_hz),
+        }
+        if args.fmri_peak_mm:
+            payload['fmri_peak_xyz_mm'] = [float(x) for x in args.fmri_peak_mm.split(',')]
+        if args.sim_focus_mm:
+            payload['sim_focus_xyz_mm'] = [float(x) for x in args.sim_focus_mm.split(',')]
+        res = client.request_json('POST', '/api/v2/multimodal/signals/analyze', json_body=payload, timeout=90)
+
+    saved: list[str] = []
+    if args.out_dir:
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        aid = res.get('analysis_id', args.modality)
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        jp = od / f'{aid}_{args.modality}.json'
+        jp.write_text(json.dumps(compact, indent=2, ensure_ascii=False), encoding='utf-8')
+        saved.append(str(jp))
+        png = _decode_b64_png(res.get('plot_png_b64') or '')
+        if png:
+            pp = od / f'{aid}_{args.modality}.png'
+            pp.write_bytes(png)
+            saved.append(str(pp))
+
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        compact['saved_files'] = saved
+        _emit(compact, True)
+        return 0
+    m = res.get('metrics') or {}
+    print(f"[SIGNAL {args.modality.upper()} OK] analysis_id={res.get('analysis_id')} | verdict={m.get('verdict')}")
+    print(f"  Metrics : {json.dumps(m, ensure_ascii=False)[:320]}")
+    for sf in saved:
+        print(f'  Saved   : {sf}')
+    return 0
+
+
 # =============================================================================
 # CLI Parser
 # =============================================================================
@@ -1392,6 +1766,94 @@ def build_parser() -> argparse.ArgumentParser:
     p_hc.add_argument('--hydrophone-sn', default='Onda-HGL-0200', help='Hydrophone model / serial number')
     p_hc.add_argument('--out-dir', default='', help='Save calibrated FPGA/Verasonics/Sonic files + HTML bench certificate')
     p_hc.set_defaults(func=cmd_hydrophone_calibrate)
+
+    # v3.3 Full Workbench Parity + Multimodal Experiment Subcommands
+    p_sct = sub.add_parser('mri-sct', parents=[sub_common], help='MRI -> pseudo-CT (sCT) cross-modal synthesis & OOD guard')
+    p_sct.add_argument('action', choices=['status', 'run'])
+    p_sct.add_argument('--sample-id', default='', help='Built-in MRI sample ID')
+    p_sct.add_argument('--mr-file', default='', help='Local T1 MRI .nii.gz file')
+    p_sct.add_argument('--out-dir', default='', help='Download synthesized sCT .nii.gz locally')
+    p_sct.set_defaults(func=cmd_mri_sct)
+
+    p_sw = sub.add_parser('screen-window', parents=[sub_common], help='Pre-op skull acoustic window screening & clinical report')
+    p_sw.add_argument('--case-id', default='')
+    p_sw.add_argument('--sct-job-id', default='')
+    p_sw.add_argument('--ct-file', default='', help='Optional local CT .nii.gz')
+    p_sw.add_argument('--duty-cycle', type=float, default=0.05)
+    p_sw.add_argument('--sonication-s', type=float, default=30.0)
+    p_sw.add_argument('--target-mpa', type=float, default=0.60)
+    p_sw.add_argument('--skull-limit-mpa', type=float, default=1.05)
+    p_sw.add_argument('--out-html', default='', help='Optional path to save screening HTML report')
+    p_sw.set_defaults(func=cmd_screen_window)
+
+    p_cs = sub.add_parser('cohort-screen', parents=[sub_common], help='Batch multi-patient acoustic window screening & CSV/HTML export')
+    p_cs.add_argument('--max-cases', type=int, default=12)
+    p_cs.add_argument('--out-dir', default='')
+    p_cs.set_defaults(func=cmd_cohort_screen)
+
+    p_bh = sub.add_parser('bioheat', parents=[sub_common], help='Run 3D Bioheat thermal solver or FDA/ITRUSST safe protocol optimizer')
+    p_bh.add_argument('--case-id', default='')
+    p_bh.add_argument('--plan-id', default='')
+    p_bh.add_argument('--freq-khz', type=float, default=250.0)
+    p_bh.add_argument('--duty-cycle', type=float, default=0.05)
+    p_bh.add_argument('--on-s', type=float, default=30.0)
+    p_bh.add_argument('--cool-s', type=float, default=45.0)
+    p_bh.add_argument('--n-trains', type=int, default=3)
+    p_bh.add_argument('--target-mpa', type=float, default=0.55)
+    p_bh.add_argument('--optimize-fda', action='store_true', help='Run FDA/ITRUSST safety envelope optimizer')
+    p_bh.set_defaults(func=cmd_bioheat)
+
+    p_nav = sub.add_parser('nav-export', parents=[sub_common], help='Export surgical neuronavigation file (Slicer / Brainsight / StealthStation / Brainlab)')
+    p_nav.add_argument('--plan-id', required=True)
+    p_nav.add_argument('--vendor', default='slicer', choices=['slicer', 'brainsight', 'stealthstation', 'brainlab'])
+    p_nav.add_argument('--out', default='')
+    p_nav.set_defaults(func=cmd_nav_export)
+
+    p_dc = sub.add_parser('dataset-compiler', parents=[sub_common], help='Compile & export commercial-safe training datasets')
+    p_dc.add_argument('action', choices=['sources', 'preview', 'export'])
+    p_dc.add_argument('--recipe', default='tfuscapes-3d')
+    p_dc.add_argument('--sim-ids', default='', help='Comma-separated simulation IDs')
+    p_dc.add_argument('--include-noncommercial', action='store_true', help='Include NC research data (never for commercial release)')
+    p_dc.add_argument('--out', default='')
+    p_dc.set_defaults(func=cmd_dataset_compiler)
+
+    p_ml = sub.add_parser('mlflow', parents=[sub_common], help='Check or trigger MLflow experiment ledger sync')
+    p_ml.add_argument('action', choices=['status', 'sync'])
+    p_ml.set_defaults(func=cmd_mlflow)
+
+    p_xs = sub.add_parser('cross-solver', parents=[sub_common], help='Inspect 3-way FDTD / k-Wave / Surrogate benchmark and export V&V report')
+    p_xs.add_argument('--out-dir', default='')
+    p_xs.set_defaults(func=cmd_cross_solver)
+
+    p_au = sub.add_parser('audit-log', parents=[sub_common], help='Download clinical compliance audit trail CSV')
+    p_au.add_argument('--out', default='synrise_clinical_audit_log.csv')
+    p_au.set_defaults(func=cmd_audit_log)
+
+    p_tr = sub.add_parser('train', parents=[sub_common], help='Launch & monitor managed PyTorch GPU multimodal training jobs')
+    p_tr.add_argument('action', choices=['catalog', 'start', 'list', 'status', 'cancel'])
+    p_tr.add_argument('--blueprint', default='multimodal_acoustic_fusion', choices=['mri_to_sct_3d', 'multimodal_acoustic_fusion', 'neuromod_response_mlp'])
+    p_tr.add_argument('--name', default='')
+    p_tr.add_argument('--epochs', type=int, default=8)
+    p_tr.add_argument('--lr', type=float, default=2e-3)
+    p_tr.add_argument('--seed', type=int, default=42)
+    p_tr.add_argument('--dataset-tier', default='commercial_synrise_internal')
+    p_tr.add_argument('--allow-noncommercial-research', action='store_true')
+    p_tr.add_argument('--job-id', default='')
+    p_tr.add_argument('--wait', action='store_true', help='Wait for training job to complete')
+    p_tr.set_defaults(func=cmd_train)
+
+    p_sig = sub.add_parser('signal-analyze', parents=[sub_common], help='Analyze non-acoustic multimodal signals (EEG / fMRI / IR Thermal / CT-MRI) aligned with tFUS dose')
+    p_sig.add_argument('--modality', required=True, choices=['eeg', 'fmri', 'thermal_ir', 'ct_mri'])
+    p_sig.add_argument('--csv', default='', help='Optional local signal CSV (omit to run built-in phantom sample)')
+    p_sig.add_argument('--casebook-id', default='')
+    p_sig.add_argument('--acoustic-mpa', type=float, default=0.62)
+    p_sig.add_argument('--ispta', type=float, default=340.0)
+    p_sig.add_argument('--sim-dt-c', type=float, default=0.42)
+    p_sig.add_argument('--fs-hz', type=float, default=250.0)
+    p_sig.add_argument('--fmri-peak-mm', default='', help='Measured fMRI peak x,y,z in mm')
+    p_sig.add_argument('--sim-focus-mm', default='', help='Simulated acoustic focus x,y,z in mm')
+    p_sig.add_argument('--out-dir', default='', help='Save metrics JSON and scientific plot PNG locally')
+    p_sig.set_defaults(func=cmd_signal_analyze)
 
     return ap
 

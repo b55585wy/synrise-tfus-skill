@@ -1,12 +1,16 @@
 ---
 name: synrise-tfus
 description: >
-  Operate the Synrise tFUS Clinical & Simulation Workbench (v3.0+) via its lightweight HTTPS CLI.
+  Operate the Synrise tFUS Clinical & Simulation Workbench (v3.3+) via its lightweight HTTPS CLI.
   Use when the user asks to run transcranial focused ultrasound (tFUS) acoustic simulation,
-  de-identify and ingest hospital skull CT DICOM archives, optimize 64/128/256-element phased-array
-  transducer phases/delays to suppress skull hotspots, run live 3D k-Wave CUDA physics verification,
-  check platform health/CI/benchmarks/leaderboards, pack and submit FP16 .npz model predictions with
-  MLflow lineage, sign off clinical casebooks, or export IEC 62304 / YY/T 0664 SaMD DHF bundles.
+  de-identify hospital skull CT DICOMs, run MRI-to-sCT cross-modal synthesis & OOD checks,
+  screen single/batch skull acoustic windows, run 3D Bioheat & FDA safety optimization,
+  export surgical neuronavigation files (Slicer/Brainsight/StealthStation/Brainlab),
+  optimize 64/128/256-ch phased arrays & export FPGA/Verasonics/Sonic TPO hardware protocols,
+  close the water-tank hydrophone calibration loop, launch managed PyTorch GPU multimodal training
+  (MRI->sCT, 3D acoustic fusion, neuromodulation response), analyze non-acoustic multimodal signals
+  (EEG/LFP PSD, fMRI BOLD alignment, IR thermography vs Bioheat, CT-MRI alignment), compile datasets,
+  sync MLflow, submit FP16 models, or export IEC 62304 SaMD DHF bundles.
 ---
 
 # Synrise tFUS Workbench Skill (`synrise-tfus`)
@@ -126,7 +130,38 @@ python <cli> hydrophone-calibrate \
   --json
 ```
 
-### 9. Export IEC 62304 / YY/T 0664 SaMD DHF Bundle
+### 9. Multimodal GPU Model Training & Non-Acoustic Signal Alignment (v3.3)
+Launch and monitor managed PyTorch GPU multimodal training jobs (commercial license isolation strictly enforced):
+```bash
+python <cli> train catalog
+python <cli> train start --blueprint multimodal_acoustic_fusion --epochs 8 --wait --json
+# Blueprints: mri_to_sct_3d | multimodal_acoustic_fusion | neuromod_response_mlp
+python <cli> train list
+python <cli> train status --job-id <mmt-...>
+```
+Analyze non-acoustic multimodal signals aligned against tFUS acoustic/thermal dose and save scientific plots:
+```bash
+python <cli> signal-analyze --modality eeg --csv ./eeg_pre_post.csv --acoustic-mpa 0.62 --out-dir ./sig_out
+python <cli> signal-analyze --modality fmri --fmri-peak-mm "-14.2,-18.5,4.1" --sim-focus-mm "-13.5,-19.2,4.8" --out-dir ./sig_out
+python <cli> signal-analyze --modality thermal_ir --csv ./ir_temp.csv --sim-dt-c 0.42 --out-dir ./sig_out
+python <cli> signal-analyze --modality ct_mri --json
+```
+
+### 10. Full Workbench UI Parity Commands (MRI→sCT, Screening, Bioheat, Navigation, Compiler, MLflow)
+```bash
+python <cli> mri-sct status
+python <cli> mri-sct run --mr-file ./t1.nii.gz --out-dir ./sct_out --json
+python <cli> screen-window --case-id <id> --out-html ./window_report.html --json
+python <cli> cohort-screen --max-cases 12 --out-dir ./cohort_out --json
+python <cli> bioheat --freq-khz 500 --duty-cycle 0.05 --optimize-fda --json
+python <cli> nav-export --plan-id <plan_id> --vendor slicer --out ./nav_slicer.json
+python <cli> dataset-compiler sources
+python <cli> mlflow status
+python <cli> cross-solver --out-dir ./vv_out
+python <cli> audit-log --out ./clinical_audit.csv
+```
+
+### 11. Export IEC 62304 / YY/T 0664 SaMD DHF Bundle
 ```bash
 python <cli> samd-export --out ./synrise_samd_dhf.zip --json
 ```
