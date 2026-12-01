@@ -89,7 +89,23 @@ Add `--dual-target` for simultaneous dual-target focusing. Outputs `*_drive_tabl
 python <cli> kwave-verify --freq-khz 500 --dicom-id <dcm-...> --out-dir ./kwave_out --json
 ```
 
-### 6. Model Evaluation & Leaderboard Submission (FP16 `.npz` + MLflow Lineage)
+### 6. Validate Local Datasets & Model Code Packages (Upload + Eval Spec Check)
+Before submitting any local dataset pack (`.npz` / `.zip` / folder) or model code/weights bundle (`infer.py` + checkpoints + `submission.json` + `requirements.txt`), always validate it in dry-run mode first:
+```bash
+# Validate local physics training dataset (schema, solver, NaN, split leakage, commercial license gate)
+python <cli> validate-dataset --path ./my_dataset_pack.npz --json
+python <cli> validate-dataset --list
+
+# Validate local model code/weights folder or .zip (local AST/JSON check + server strict tfus-io-v2 eval spec)
+python <cli> validate-model --path ./my_model_code_dir --json
+python <cli> validate-model --path ./my_model_bundle.zip --json
+
+# Download official compliant skeleton template
+python <cli> download-template --out ./tfus-model-submission-template.zip
+```
+Only add `--commit` after validation passes AND the user explicitly confirms publishing/ingesting.
+
+### 6b. Pack Raw Predictions to FP16 `.npz` & Submit to Leaderboard (MLflow Lineage)
 When an algorithm engineer wants to evaluate a newly trained model on the Workbench:
 1. **Always run `/inspect` dry-run first** (omit `--commit`):
    ```bash

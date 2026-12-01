@@ -11,6 +11,7 @@ No SSH access or local GPU required. Only Python 3.9+ stdlib is needed (numpy op
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import getpass
 import hashlib
@@ -34,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.3.0'
+__version__ = '3.3.1'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -1634,6 +1635,215 @@ def cmd_signal_analyze(client: SynriseClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _zip_local_dir(dir_path: Path) -> bytes:
+    """Pack a local dataset or model code directory into an in-memory .zip (excluding git/venv/caches)."""
+    skip_dirs = {'.git', '__pycache__', '.venv', 'venv', 'node_modules', '.mypy_cache', '.pytest_cache'}
+    buf = io.BytesIO()
+    count = 0
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(dir_path.rglob('*')):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(dir_path)
+            if any(part in skip_dirs for part in rel.parts) or p.suffix.lower() in ('.pyc', '.pyo'):
+                continue
+            zf.write(p, arcname=rel.as_posix())
+            count += 1
+    if count == 0:
+        raise SystemExit(f'[ERROR] Directory contains no packable files: {dir_path}')
+    return buf.getvalue()
+
+
+def cmd_validate_dataset(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.list:
+        res = client.request_json('GET', '/api/v2/datasets/ingest/list', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[INGESTED DATASETS] total={res.get('total_packs')} | commercial_safe={res.get('total_commercial_safe')}")
+            for pk in (res.get('packs') or [])[:15]:
+                print(f"  - {pk.get('pack_id')} | solver={pk.get('solver')} | lic={pk.get('license')} | comm={pk.get('commercial_safe')} | split={pk.get('assigned_split')}")
+        return 0
+
+    if not args.path:
+        raise SystemExit('[ERROR] Provide --path <dataset.npz|dataset.zip|folder> or --list.')
+    p = Path(args.path)
+    if not p.exists():
+        raise SystemExit(f'[ERROR] Path not found: {p}')
+    if p.is_dir():
+        raw = _zip_local_dir(p)
+        fname = f'{p.name}.zip'
+        ctype = 'application/zip'
+    else:
+        raw = p.read_bytes()
+        fname = p.name
+        ctype = 'application/zip' if p.suffix.lower() == '.zip' else 'application/octet-stream'
+
+    body, mtype = _multipart_body('file', fname, raw, content_type=ctype)
+    res = client.request_json('POST', '/api/v2/datasets/ingest/inspect', raw_body=body, content_type=mtype, timeout=180)
+    passed = bool(res.get('passed'))
+    comm_safe = bool(res.get('commercial_safe'))
+    committed_res = None
+    if args.commit:
+        if not (passed and comm_safe):
+            raise SystemExit(
+                f"[BLOCKED] Refusing to commit dataset: passed={passed}, commercial_safe={comm_safe}, "
+                f"errors={res.get('errors')}"
+            )
+        committed_res = client.request_json(
+            'POST',
+            '/api/v2/datasets/ingest/commit',
+            json_body={'staging_id': res['staging_id'], 'notes': args.notes or ''},
+            timeout=120,
+        )
+
+    out = {'inspect': res, 'committed': committed_res is not None, 'commit': committed_res}
+    if args.json:
+        _emit(out, True)
+        return 0 if (passed and comm_safe) else 2
+
+    verdict = 'PASS (UPLOAD & COMMERCIAL SPEC OK)' if (passed and comm_safe) else 'FAIL / BLOCKED'
+    print(f'[DATASET VALIDATE] {verdict} | file={fname} ({len(raw)/1024:.1f} KB)')
+    print(f"  Staging ID : {res.get('staging_id')} | solver={res.get('solver')} | freq={res.get('frequency_hz')} Hz | split={res.get('assigned_split')}")
+    print(f"  Commercial : safe={comm_safe} | {res.get('license_message') or res.get('license')}")
+    for err in res.get('errors') or []:
+        print(f'  [ERR]      : {err}')
+    for warn in res.get('warnings') or []:
+        print(f'  [WARN]     : {warn}')
+    if committed_res:
+        print(f"  [COMMITTED]: pack_id={committed_res.get('pack_id')}")
+    elif passed and comm_safe:
+        print('  [DRY-RUN]  : Validation only. Pass `--commit` to register into the staged training pool.')
+    return 0 if (passed and comm_safe) else 2
+
+
+def _local_model_preflight(p: Path, raw_zip: bytes | None) -> list[str]:
+    """Static local AST / JSON pre-flight checks on infer.py and submission.json before uploading."""
+    local_errors: list[str] = []
+    if p.is_dir():
+        inf = p / 'infer.py'
+        if inf.is_file():
+            try:
+                ast.parse(inf.read_text(encoding='utf-8'))
+            except SyntaxError as exc:
+                local_errors.append(f'local infer.py syntax error at line {exc.lineno}: {exc.msg}')
+        sub = p / 'submission.json'
+        if sub.is_file():
+            try:
+                json.loads(sub.read_text(encoding='utf-8'))
+            except Exception as exc:
+                local_errors.append(f'local submission.json invalid JSON: {exc}')
+    elif raw_zip is not None and p.suffix.lower() == '.zip':
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_zip), 'r') as zf:
+                for name in zf.namelist():
+                    low = name.lower()
+                    if low.endswith('infer.py'):
+                        try:
+                            ast.parse(zf.read(name).decode('utf-8', errors='replace'))
+                        except SyntaxError as exc:
+                            local_errors.append(f'{name} syntax error at line {exc.lineno}: {exc.msg}')
+                    elif low.endswith('submission.json'):
+                        try:
+                            json.loads(zf.read(name).decode('utf-8'))
+                        except Exception as exc:
+                            local_errors.append(f'{name} invalid JSON: {exc}')
+        except zipfile.BadZipFile:
+            local_errors.append('Corrupt .zip archive')
+    return local_errors
+
+
+def cmd_validate_model(client: SynriseClient, args: argparse.Namespace) -> int:
+    p = Path(args.path)
+    if not p.exists():
+        raise SystemExit(f'[ERROR] Path not found: {p}')
+    if p.is_dir():
+        raw = _zip_local_dir(p)
+        fname = f'{p.name}.zip'
+        ctype = 'application/zip'
+    else:
+        raw = p.read_bytes()
+        fname = p.name
+        ctype = 'application/zip' if p.suffix.lower() == '.zip' else 'application/octet-stream'
+
+    local_errs = _local_model_preflight(p, raw if fname.endswith('.zip') else None)
+    body, mtype = _multipart_body('file', fname, raw, content_type=ctype)
+    insp = client.request_json('POST', '/api/v2/models/submissions/inspect', raw_body=body, content_type=mtype, timeout=180)
+    strict_ok = bool(insp.get('strict_ready')) and len(local_errs) == 0
+
+    committed_res = None
+    if args.commit:
+        if not strict_ok:
+            raise SystemExit(
+                f"[BLOCKED] Model package failed strict spec check: local_errors={local_errs}, "
+                f"missing={insp.get('missing_required_fields')}, strict_errors={insp.get('strict_errors')}"
+            )
+        inf = insp.get('inferred') or {}
+        commit_payload = {
+            'staging_id': insp['staging_id'],
+            'id': inf.get('id') or f'custom-{uuid.uuid4().hex[:8]}',
+            'name': inf.get('name') or p.stem,
+            'author': inf.get('author') or 'researcher',
+            'cohort_id': inf.get('cohort_id') or 'babelbrain-local',
+            'paradigm': inf.get('paradigm') or 'dl_pure',
+            'pressure_kind': inf.get('pressure_kind') or 'p_max',
+            'unit': inf.get('unit') or 'Pa',
+            'typical_ms': float(inf.get('typical_ms') or 120.0),
+            'strict_mode': True,
+        }
+        committed_res = client.request_json('POST', '/api/v2/models/submissions/commit', json_body=commit_payload, timeout=180)
+
+    out = {
+        'strict_compliant': strict_ok,
+        'local_preflight_errors': local_errs,
+        'inspect': insp,
+        'committed': committed_res is not None,
+        'commit': committed_res,
+    }
+    if args.json:
+        _emit(out, True)
+        return 0 if strict_ok else 2
+
+    verdict = 'PASS (UPLOAD & EVAL SPEC COMPLIANT)' if strict_ok else 'NEEDS FIX (SPEC CHECK FAILED)'
+    print(f'[MODEL VALIDATE] {verdict} | package={fname} ({len(raw)/1024:.1f} KB)')
+    print(
+        f"  Mode       : {insp.get('mode')} | policy={insp.get('execution_policy')} | "
+        f"manifest={insp.get('manifest_found')} | infer.py={insp.get('has_infer_py')}"
+    )
+    print(
+        f"  Artifacts  : checkpoints={len(insp.get('checkpoint_files') or [])} | "
+        f"tensors={len(insp.get('tensor_files') or [])} | env_files={insp.get('env_files') or []}"
+    )
+    inf = insp.get('inferred') or {}
+    print(
+        f"  Eval Spec  : cohort={inf.get('cohort_id')} | pressure_kind={inf.get('pressure_kind')} ({inf.get('unit')}) | "
+        f"license={inf.get('training_license_tier')} | staging_id={insp.get('staging_id')}"
+    )
+    if insp.get('missing_required_fields'):
+        print(f"  [MISSING]  : {', '.join(insp['missing_required_fields'])}")
+    for err in local_errs + list(insp.get('strict_errors') or []):
+        print(f'  [ERR]      : {err}')
+    for warn in (inf.get('warnings') or []):
+        print(f'  [WARN]     : {warn}')
+    if committed_res:
+        print(f"  [COMMITTED]: published to leaderboard!")
+    elif strict_ok:
+        print('  [DRY-RUN]  : Validation only. Pass `--commit` to submit to the shared leaderboard.')
+    return 0 if strict_ok else 2
+
+
+def cmd_download_template(client: SynriseClient, args: argparse.Namespace) -> int:
+    _, _, raw = client.request_raw('GET', '/api/v2/models/submission-template.zip', timeout=60)
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+    if args.json:
+        _emit({'ok': True, 'path': str(out_p), 'bytes': len(raw)}, True)
+    else:
+        print(f'[TEMPLATE SAVED] {out_p} ({len(raw)/1024:.1f} KB)')
+    return 0
+
+
 # =============================================================================
 # CLI Parser
 # =============================================================================
@@ -1854,6 +2064,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sig.add_argument('--sim-focus-mm', default='', help='Simulated acoustic focus x,y,z in mm')
     p_sig.add_argument('--out-dir', default='', help='Save metrics JSON and scientific plot PNG locally')
     p_sig.set_defaults(func=cmd_signal_analyze)
+
+    # v3.3.1 Local Dataset & Model Code Package Spec Compliance Validators
+    p_vd = sub.add_parser('validate-dataset', parents=[sub_common], help='Upload local dataset (.npz/.zip/folder) to validate upload & commercial-license spec')
+    p_vd.add_argument('--path', default='', help='Local dataset .npz, .zip, or folder')
+    p_vd.add_argument('--list', action='store_true', help='List previously ingested training packs')
+    p_vd.add_argument('--notes', default='', help='Optional notes when committing')
+    p_vd.add_argument('--commit', action='store_true', help='Commit validated commercial-safe pack (omit for dry-run inspection)')
+    p_vd.set_defaults(func=cmd_validate_dataset)
+
+    p_vm = sub.add_parser('validate-model', parents=[sub_common], help='Upload local model code/weights/predictions (.zip/folder/.npy) to validate upload & eval spec')
+    p_vm.add_argument('--path', required=True, help='Local model code directory, .zip archive, or .npy/.nii.gz file')
+    p_vm.add_argument('--commit', action='store_true', help='Commit strict-compliant package to leaderboard (omit for dry-run validation)')
+    p_vm.set_defaults(func=cmd_validate_model)
+
+    p_dt = sub.add_parser('download-template', parents=[sub_common], help='Download official model submission template .zip (tfus-io-v2)')
+    p_dt.add_argument('--out', default='tfus-model-submission-template.zip', help='Output .zip path')
+    p_dt.set_defaults(func=cmd_download_template)
 
     return ap
 
