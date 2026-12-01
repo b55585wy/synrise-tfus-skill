@@ -16,10 +16,14 @@ import getpass
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
+import struct
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -29,7 +33,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.1.2'
+__version__ = '3.1.3'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -94,6 +98,179 @@ def _decode_b64_png(b64_str: str) -> bytes | None:
         return None
 
 
+def _is_fake_ip(ip_str: str) -> bool:
+    """Detect Clash/Mihomo/Surge TUN Fake-IP range (198.18.0.0/15)."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        return ip in ipaddress.ip_network('198.18.0.0/15')
+    except ValueError:
+        return False
+
+
+def _is_private_lan_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        return ip.version == 4 and ip.is_private and not ip.is_loopback and not _is_fake_ip(ip_str)
+    except ValueError:
+        return False
+
+
+def _lookup_hosts_file(hostname: str) -> str | None:
+    hosts_p = (
+        Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'drivers' / 'etc' / 'hosts'
+        if os.name == 'nt'
+        else Path('/etc/hosts')
+    )
+    if not hosts_p.is_file():
+        return None
+    target = hostname.lower()
+    try:
+        for line in hosts_p.read_text(encoding='utf-8', errors='ignore').splitlines():
+            line = line.split('#', 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and target in [p.lower() for p in parts[1:]]:
+                if not _is_fake_ip(parts[0]):
+                    return parts[0]
+    except OSError:
+        return None
+    return None
+
+
+def _discover_lan_dns_servers() -> list[str]:
+    """Find private corporate LAN DNS servers from physical NICs (bypassing TUN 198.18.x.x)."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ip_s: str) -> None:
+        ip_s = ip_s.strip()
+        if ip_s not in seen and _is_private_lan_ip(ip_s):
+            seen.add(ip_s)
+            found.append(ip_s)
+
+    if os.name == 'nt':
+        try:
+            r = subprocess.run(
+                ['ipconfig', '/all'],
+                capture_output=True, text=True, errors='ignore', timeout=4,
+            )
+            in_dns = False
+            for line in r.stdout.splitlines():
+                if 'DNS' in line and ':' in line:
+                    in_dns = True
+                    for m in re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', line.split(':', 1)[1]):
+                        _add(m)
+                elif in_dns:
+                    if ':' in line:
+                        in_dns = False
+                    else:
+                        for m in re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', line):
+                            _add(m)
+        except Exception:
+            pass
+    else:
+        for cmd in (['scutil', '--dns'], ['nmcli', 'dev', 'show']):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, errors='ignore', timeout=3)
+                for m in re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', r.stdout):
+                    _add(m)
+            except Exception:
+                pass
+        resolv = Path('/etc/resolv.conf')
+        if resolv.is_file():
+            try:
+                for line in resolv.read_text(encoding='utf-8', errors='ignore').splitlines():
+                    if line.strip().startswith('nameserver'):
+                        for m in re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}\b', line):
+                            _add(m)
+            except OSError:
+                pass
+    return found
+
+
+def _dns_query_a_udp(hostname: str, dns_ip: str, timeout: float = 1.0) -> str | None:
+    """Minimal pure-stdlib UDP DNS A-record query to bypass Fake-IP TUN resolvers."""
+    txid = os.urandom(2)
+    header = txid + struct.pack('!HHHHH', 0x0100, 1, 0, 0, 0)
+    qname = b''.join(
+        bytes([len(label)]) + label.encode('ascii')
+        for label in hostname.strip('.').split('.')
+        if label
+    ) + b'\x00'
+    packet = header + qname + struct.pack('!HH', 1, 1)  # QTYPE=A, QCLASS=IN
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(packet, (dns_ip, 53))
+            resp, _ = sock.recvfrom(1024)
+        except OSError:
+            return None
+
+    if len(resp) < 12 or resp[:2] != txid:
+        return None
+    flags, qdcount, ancount = struct.unpack('!HHH', resp[2:8])
+    if (flags & 0x000F) != 0 or ancount == 0:
+        return None
+
+    def _skip_name(buf: bytes, offset: int) -> int:
+        while offset < len(buf):
+            length = buf[offset]
+            if length == 0:
+                return offset + 1
+            if (length & 0xC0) == 0xC0:
+                return offset + 2
+            offset += 1 + length
+        return offset
+
+    off = 12
+    for _ in range(qdcount):
+        off = _skip_name(resp, off) + 4
+    for _ in range(ancount):
+        off = _skip_name(resp, off)
+        if off + 10 > len(resp):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack('!HHIH', resp[off:off + 10])
+        off += 10
+        if rtype == 1 and rclass == 1 and rdlen == 4 and off + 4 <= len(resp):
+            ip_s = socket.inet_ntoa(resp[off:off + 4])
+            if not _is_fake_ip(ip_s):
+                return ip_s
+        off += rdlen
+    return None
+
+
+def _auto_bypass_fake_ip(server_url: str) -> str:
+    """If system DNS returns a Clash/Mihomo TUN Fake-IP (198.18.x.x), resolve real LAN IP automatically."""
+    host = urllib.parse.urlparse(server_url).hostname or ''
+    if not host:
+        return ''
+    try:
+        ipaddress.ip_address(host)
+        return ''  # Already a literal IP
+    except ValueError:
+        pass
+    try:
+        sys_ip = socket.gethostbyname(host)
+    except OSError:
+        sys_ip = ''
+    if sys_ip and not _is_fake_ip(sys_ip):
+        return ''
+
+    # 1. Try local hosts file
+    from_hosts = _lookup_hosts_file(host)
+    if from_hosts:
+        return from_hosts
+
+    # 2. Query private corporate LAN DNS servers directly (TUN always routes RFC 1918 DIRECT)
+    for dns_ip in _discover_lan_dns_servers():
+        ans = _dns_query_a_udp(host, dns_ip, timeout=1.0)
+        if ans:
+            return ans
+    return ''
+
+
 def _make_pinned_https_handler(connect_host: str, ctx: ssl.SSLContext) -> urllib.request.HTTPSHandler:
     """Connect TCP directly to `connect_host` while preserving SNI and Host header (like `curl --resolve`)."""
     class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -133,6 +310,11 @@ class SynriseClient:
             if connect_host is not None
             else (os.environ.get('SYNRISE_TFUS_CONNECT_HOST') or str(self.cfg.get('connect_host') or ''))
         ).strip()
+        self._explicit_connect_host = bool(connect_host)
+        if not self.connect_host:
+            auto_ip = _auto_bypass_fake_ip(self.server)
+            if auto_ip:
+                self.connect_host = auto_ip
         self.no_proxy = bool(no_proxy) if no_proxy is not None else (
             _env_truthy('SYNRISE_TFUS_NO_PROXY') or bool(self.cfg.get('no_proxy', False)) or bool(self.connect_host)
         )
@@ -188,10 +370,10 @@ class SynriseClient:
             except OSError:
                 pass
         self.cfg['server'] = self.server
-        if self.connect_host:
+        if self._explicit_connect_host and self.connect_host:
             self.cfg['connect_host'] = self.connect_host
-        elif 'connect_host' in self.cfg:
-            self.cfg.pop('connect_host', None)
+        elif not self._explicit_connect_host and 'connect_host' in self.cfg and not os.environ.get('SYNRISE_TFUS_CONNECT_HOST'):
+            pass
         self.cfg['no_proxy'] = self.no_proxy
         self.cfg['insecure'] = self.insecure
         if self.csrf_token:
