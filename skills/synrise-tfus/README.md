@@ -37,12 +37,12 @@ chmod +x install.sh && ./install.sh
 在终端执行一次交互登录（密码不会落盘，仅保存会话 Cookie 与 CSRF Token 至 `~/.synrise-tfus/`）：
 
 ```bash
-synrise-tfus login --server https://dev.synrise-tech.com
+synrise-tfus login --server https://tfus.synrise-tech.com
 ```
 
 > 若公司电脑开启了本地 Clash / Meta 等代理软件导致内网域名连接失败，可加 `--no-proxy`（会自动记入本地配置）：
 > ```bash
-> synrise-tfus login --server https://dev.synrise-tech.com --no-proxy
+> synrise-tfus login --server https://tfus.synrise-tech.com --no-proxy
 > ```
 
 也支持 CI/无交互环境变量：`SYNRISE_TFUS_SERVER`、`SYNRISE_TFUS_USER`、`SYNRISE_TFUS_PASS`（或 `SYNRISE_TFUS_TOKEN`）。

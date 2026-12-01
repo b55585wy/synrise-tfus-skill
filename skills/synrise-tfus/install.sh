@@ -31,5 +31,5 @@ echo "[OK] Created CLI shim -> ${SHIM}"
 
 echo ""
 echo "Next step — sign in once:"
-echo "  python3 \"${CLI_TARGET}\" login --server https://dev.synrise-tech.com"
+echo "  python3 \"${CLI_TARGET}\" login --server https://tfus.synrise-tech.com"
 echo "  (Add ~/.local/bin to PATH if not already present, and pass --no-proxy if behind a local proxy)"

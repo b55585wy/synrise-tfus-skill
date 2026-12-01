@@ -45,11 +45,11 @@
 ### 2. 登录一次工作台账号
 
 ```bash
-synrise-tfus login --server https://dev.synrise-tech.com
+synrise-tfus login --server https://tfus.synrise-tech.com
 ```
 
 - 密码**不会**落盘，仅在 `~/.synrise-tfus/` 保存会话 Cookie 与 CSRF Token。
-- 若本机开启了 Clash / Meta 等代理导致内网 HTTPS 握手异常，可加 `--no-proxy` 或将 `dev.synrise-tech.com` 加入直连分流规则。
+- 若本机开启了 Clash / Meta 等代理导致内网 HTTPS 握手异常，可加 `--no-proxy` 或将 `tfus.synrise-tech.com` 加入直连分流规则。
 - 无交互/CI 场景也支持环境变量：`SYNRISE_TFUS_SERVER`、`SYNRISE_TFUS_USER`、`SYNRISE_TFUS_PASS`（或 Personal API Token `SYNRISE_TFUS_TOKEN`）。
 
 ---

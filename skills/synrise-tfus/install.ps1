@@ -50,5 +50,5 @@ if (-not $SkipPath) {
 
 Write-Host ""
 Write-Host "Next step — sign in once:" -ForegroundColor Yellow
-Write-Host "  python `"$CliTarget`" login --server https://dev.synrise-tech.com"
+Write-Host "  python `"$CliTarget`" login --server https://tfus.synrise-tech.com"
 Write-Host "  (Add --no-proxy if using a local Clash/Meta VPN proxy)"

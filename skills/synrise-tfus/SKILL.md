@@ -11,7 +11,7 @@ description: >
 
 # Synrise tFUS Workbench Skill (`synrise-tfus`)
 
-Use this skill to control Synrise's remote GPU tFUS Workbench (`https://dev.synrise-tech.com` by default) from any developer laptop via natural language — **no local GPU or SSH access required**.
+Use this skill to control Synrise's remote GPU tFUS Workbench (`https://tfus.synrise-tech.com` by default) from any developer laptop via natural language — **no local GPU or SSH access required**.
 
 ## CLI Entrypoint
 

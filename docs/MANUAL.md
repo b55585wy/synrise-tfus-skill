@@ -1,7 +1,7 @@
 # Synrise tFUS Agent Skill（`synrise-tfus` v3.1）使用说明书与实战场景手册
 
 > **版本**：v3.1.0｜**适用平台**：Windows / macOS / Linux｜**兼容 AI 客户端**：Antigravity、Codex、Claude Code、Cursor  
-> **服务端依赖**：Synrise tFUS Workbench v3.0+（默认 `https://dev.synrise-tech.com`）  
+> **服务端依赖**：Synrise tFUS Workbench v3.0+（默认 `https://tfus.synrise-tech.com`）  
 > **本地环境要求**：Python 3.9+（零重依赖；仅模型提交 `submit-model` 需 `numpy`），**无需本地 GPU，无需服务器 SSH 权限**。
 
 ---
@@ -71,16 +71,16 @@ synrise-tfus --version
 ### 第 3 步：交互登录一次（密码不落盘）
 
 ```bash
-synrise-tfus login --server https://dev.synrise-tech.com
+synrise-tfus login --server https://tfus.synrise-tech.com
 ```
 
 按提示输入你的公司 Workbench 账号和密码即可。登录成功后：
 - 本地仅在 `~/.synrise-tfus/` 保存会话 Cookie（`session.cookies`）和 `X-TFUS-CSRF` 令牌（`config.json`），**明文密码永远不会写入磁盘**；
 - 后续在 AI 助手中对话时，AI 会直接复用这份登录态，直到会话过期或你执行 `synrise-tfus logout`。
 
-> **网络提示**：如果公司电脑开启了 Clash / Meta 等代理软件导致内网域名 `dev.synrise-tech.com` TLS 握手失败，先将 `dev.synrise-tech.com` 加入代理直连规则，或在登录时加上 `--no-proxy`（会自动记入本地配置）：
+> **网络提示**：如果公司电脑开启了 Clash / Meta 等代理软件导致内网域名 `tfus.synrise-tech.com` TLS 握手失败，先将 `tfus.synrise-tech.com` 加入代理直连规则，或在登录时加上 `--no-proxy`（会自动记入本地配置）：
 > ```bash
-> synrise-tfus login --server https://dev.synrise-tech.com --no-proxy
+> synrise-tfus login --server https://tfus.synrise-tech.com --no-proxy
 > ```
 
 ---
@@ -164,7 +164,7 @@ synrise-tfus login --server https://dev.synrise-tech.com
 - **AI 背后执行**：`synrise-tfus status` + `synrise-tfus leaderboard`
 - **真实输出示例**：
   ```text
-  === Synrise tFUS Workbench Status (https://dev.synrise-tech.com) ===
+  === Synrise tFUS Workbench Status (https://tfus.synrise-tech.com) ===
     Health    : ok
     CI Gate   : 35/35 PASS (suite=ci_regression_phase19)
     v3.0 Blind 650 kHz (n=8): Dice 0.3171 -> 0.8585 | Focus 3.29 mm | 14.79s vs FDTD 117.1s (7.9x)
@@ -199,7 +199,7 @@ synrise-tfus login --server https://dev.synrise-tech.com
 
 ```powershell
 # PowerShell 批量扫描 250 / 500 / 650 kHz 相控阵性能示例
-$env:SYNRISE_TFUS_SERVER = "https://dev.synrise-tech.com"
+$env:SYNRISE_TFUS_SERVER = "https://tfus.synrise-tech.com"
 $env:SYNRISE_TFUS_USER   = "<your_username>"
 $env:SYNRISE_TFUS_PASS   = "<your_password>"   # 或使用 $env:SYNRISE_TFUS_TOKEN
 
@@ -246,8 +246,8 @@ foreach ($f in @(250, 500, 650)) {
 
 | 报错现象 | 原因 | 解决方法 |
 | :--- | :--- | :--- |
-| `[NETWORK ERROR] SSL: UNEXPECTED_EOF_WHILE_READING` | 本机 Clash / Meta TUN 代理拦截了内网 HTTPS 流量 | 将 `dev.synrise-tech.com` 加入代理直连规则，或登录时加 `--no-proxy`；内网直连测试时也可临时走 SSH 端口转发 |
-| `[AUTH 401] Unauthorized` | 首次未登录，或登录态 Cookie 已过期 | 重新执行一次 `synrise-tfus login --server https://dev.synrise-tech.com` |
+| `[NETWORK ERROR] SSL: UNEXPECTED_EOF_WHILE_READING` | 本机 Clash / Meta TUN 代理拦截了内网 HTTPS 流量 | 将 `tfus.synrise-tech.com` 加入代理直连规则，或登录时加 `--no-proxy`；内网直连测试时也可临时走 SSH 端口转发 |
+| `[AUTH 401] Unauthorized` | 首次未登录，或登录态 Cookie 已过期 | 重新执行一次 `synrise-tfus login --server https://tfus.synrise-tech.com` |
 | PowerShell 提示找不到 `synrise-tfus` | 刚跑完 `install.ps1`，当前终端尚未重新加载 PATH | 关闭并新开一个终端，或直接调用 `python "$env:USERPROFILE\.agents\skills\synrise-tfus\scripts\synrise_tfus_cli.py"` |
 | 执行 `submit-model` 提示缺少 `numpy` | 只有打包 `.npy/.npz` 需要 `numpy` | 在本机执行 `pip install numpy` 即可（其余 10 个命令均不依赖 `numpy`） |
 | AI 助手没有自动识别到 `synrise-tfus` | 刚安装完 Skill，客户端还未刷新 Skill 列表 | 重启或新开一个 AI 对话窗口，检查 `~/.agents/skills/synrise-tfus/SKILL.md` 是否存在 |

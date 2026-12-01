@@ -14,9 +14,11 @@ import argparse
 import base64
 import getpass
 import hashlib
+import http.client
 import io
 import json
 import os
+import socket
 import ssl
 import sys
 import urllib.error
@@ -27,9 +29,9 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.1.1'
+__version__ = '3.1.2'
 
-DEFAULT_SERVER = 'https://dev.synrise-tech.com'
+DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
 CONFIG_PATH = STATE_DIR / 'config.json'
 COOKIE_PATH = STATE_DIR / 'session.cookies'
@@ -92,11 +94,29 @@ def _decode_b64_png(b64_str: str) -> bytes | None:
         return None
 
 
+def _make_pinned_https_handler(connect_host: str, ctx: ssl.SSLContext) -> urllib.request.HTTPSHandler:
+    """Connect TCP directly to `connect_host` while preserving SNI and Host header (like `curl --resolve`)."""
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            raw_sock = socket.create_connection((connect_host, self.port), self.timeout, self.source_address)
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            return self.do_open(
+                lambda host, **kw: _PinnedHTTPSConnection(host, context=ctx, **kw),
+                req,
+            )
+
+    return _PinnedHTTPSHandler(context=ctx)
+
+
 class SynriseClient:
     def __init__(
         self,
         *,
         server: str | None = None,
+        connect_host: str | None = None,
         no_proxy: bool | None = None,
         insecure: bool | None = None,
         token: str | None = None,
@@ -108,8 +128,13 @@ class SynriseClient:
             or self.cfg.get('server')
             or DEFAULT_SERVER
         ).rstrip('/')
+        self.connect_host = (
+            connect_host
+            if connect_host is not None
+            else (os.environ.get('SYNRISE_TFUS_CONNECT_HOST') or str(self.cfg.get('connect_host') or ''))
+        ).strip()
         self.no_proxy = bool(no_proxy) if no_proxy is not None else (
-            _env_truthy('SYNRISE_TFUS_NO_PROXY') or bool(self.cfg.get('no_proxy', False))
+            _env_truthy('SYNRISE_TFUS_NO_PROXY') or bool(self.cfg.get('no_proxy', False)) or bool(self.connect_host)
         )
         self.insecure = bool(insecure) if insecure is not None else (
             _env_truthy('SYNRISE_TFUS_INSECURE') or bool(self.cfg.get('insecure', False))
@@ -126,10 +151,13 @@ class SynriseClient:
                 self.cookies = {}
 
         handlers: list[Any] = []
-        if self.no_proxy:
+        if self.no_proxy or self.connect_host:
             handlers.append(urllib.request.ProxyHandler({}))
         ctx = ssl._create_unverified_context() if self.insecure else ssl.create_default_context()
-        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        if self.connect_host:
+            handlers.append(_make_pinned_https_handler(self.connect_host, ctx))
+        else:
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self.opener = urllib.request.build_opener(*handlers)
 
     def _absorb_set_cookies(self, msg_headers: Any) -> None:
@@ -160,6 +188,10 @@ class SynriseClient:
             except OSError:
                 pass
         self.cfg['server'] = self.server
+        if self.connect_host:
+            self.cfg['connect_host'] = self.connect_host
+        elif 'connect_host' in self.cfg:
+            self.cfg.pop('connect_host', None)
         self.cfg['no_proxy'] = self.no_proxy
         self.cfg['insecure'] = self.insecure
         if self.csrf_token:
@@ -237,8 +269,18 @@ class SynriseClient:
             raise SystemExit(f'[HTTP {exc.code}] {method.upper()} {path} failed: {detail[:500]}')
         except urllib.error.URLError as exc:
             hint = ''
-            if not self.no_proxy:
-                hint = ' (Tip: if behind a local Clash/Meta/VPN proxy, retry with `--no-proxy`)'
+            parsed_host = urllib.parse.urlparse(url).hostname or ''
+            try:
+                resolved_ip = socket.gethostbyname(parsed_host) if parsed_host else ''
+            except OSError:
+                resolved_ip = ''
+            if resolved_ip.startswith('198.18.') and not self.connect_host:
+                hint = (
+                    f' (Detected Clash/Meta TUN Fake-IP {resolved_ip} for {parsed_host}. '
+                    f'Bypass {parsed_host} in your proxy rules OR pass `--connect-host <server-lan-ip>`.)'
+                )
+            elif not self.no_proxy:
+                hint = ' (Tip: if behind a local Clash/Meta/VPN proxy, retry with `--no-proxy` or `--connect-host <ip>`)'
             raise SystemExit(f'[NETWORK ERROR] Cannot reach {url}: {exc.reason}{hint}')
 
     def request_json(
@@ -951,6 +993,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument('--version', action='version', version=f'synrise-tfus {__version__}')
     ap.add_argument('--server', default=None, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
+    ap.add_argument('--connect-host', default=None, help='Pin TCP connection to this IP while keeping TLS SNI/Host (bypasses Clash/Meta Fake-IP)')
     ap.add_argument('--no-proxy', action='store_true', default=None, help='Bypass local HTTP/HTTPS proxy (recommended on corporate VPN/TUN)')
     ap.add_argument('--insecure', action='store_true', default=None, help='Skip TLS verification for internal self-signed certs')
     ap.add_argument('--json', action='store_true', default=False, help='Output machine-readable JSON')
@@ -958,6 +1001,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Allow global flags both BEFORE and AFTER any subcommand (e.g. `synrise-tfus login --server ...`)
     sub_common = argparse.ArgumentParser(add_help=False)
     sub_common.add_argument('--server', default=argparse.SUPPRESS, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
+    sub_common.add_argument('--connect-host', default=argparse.SUPPRESS, help='Pin TCP connection to this IP while keeping TLS SNI/Host')
     sub_common.add_argument('--no-proxy', action='store_true', default=argparse.SUPPRESS, help='Bypass local HTTP/HTTPS proxy (recommended on corporate VPN/TUN)')
     sub_common.add_argument('--insecure', action='store_true', default=argparse.SUPPRESS, help='Skip TLS verification for internal self-signed certs')
     sub_common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Output machine-readable JSON')
@@ -1059,7 +1103,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    client = SynriseClient(server=args.server, no_proxy=args.no_proxy, insecure=args.insecure)
+    client = SynriseClient(
+        server=args.server,
+        connect_host=args.connect_host,
+        no_proxy=args.no_proxy,
+        insecure=args.insecure,
+    )
     return int(args.func(client, args))
 
 

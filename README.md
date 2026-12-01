@@ -47,7 +47,7 @@ chmod +x install.sh && ./install.sh
 ## 首次登录（Sign In Once）
 
 ```bash
-synrise-tfus login --server https://dev.synrise-tech.com
+synrise-tfus login --server https://tfus.synrise-tech.com
 ```
 
 - 密码**不会**落盘，仅在 `~/.synrise-tfus/` 保存会话 Cookie 与 `X-TFUS-CSRF` 令牌（POSIX 权限 `0600`）。
