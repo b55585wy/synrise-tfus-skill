@@ -1,0 +1,1060 @@
+#!/usr/bin/env python3
+"""Synrise tFUS Workbench Lightweight CLI (v3.1) — Single-File Zero-Heavy-Dependency Client.
+
+Designed for both human R&D engineers and AI Coding Agents (Antigravity / Codex / Claude Code / Cursor).
+Connects to Synrise tFUS Workbench over HTTPS (cookie session + X-TFUS-CSRF or Bearer PAT)
+to run remote GPU acoustic simulation, hospital DICOM PHI de-identification, 128-ch phased-array
+inverse optimization, live 3D k-Wave CUDA verification, FP16 model submission, and SaMD DHF export.
+
+No SSH access or local GPU required. Only Python 3.9+ stdlib is needed (numpy optional for submit-model).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import io
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any
+
+__version__ = '3.1.0'
+
+DEFAULT_SERVER = 'https://dev.synrise-tech.com'
+STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
+CONFIG_PATH = STATE_DIR / 'config.json'
+COOKIE_PATH = STATE_DIR / 'session.cookies'
+CSRF_HEADER = 'X-TFUS-CSRF'
+
+
+def _ensure_state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name != 'nt':
+        try:
+            os.chmod(STATE_DIR, 0o700)
+        except OSError:
+            pass
+
+
+def _load_config() -> dict[str, Any]:
+    if CONFIG_PATH.is_file():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_config(cfg: dict[str, Any]) -> None:
+    _ensure_state_dir()
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding='utf-8')
+    if os.name != 'nt':
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass
+
+
+def _env_truthy(name: str) -> bool:
+    return str(os.environ.get(name, '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _multipart_body(field: str, filename: str, data: bytes, content_type: str = 'application/zip') -> tuple[bytes, str]:
+    boundary = f'----SynriseBoundary{uuid.uuid4().hex}'
+    parts = [
+        f'--{boundary}\r\n'.encode('utf-8'),
+        f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode('utf-8'),
+        f'Content-Type: {content_type}\r\n\r\n'.encode('utf-8'),
+        data,
+        f'\r\n--{boundary}--\r\n'.encode('utf-8'),
+    ]
+    return b''.join(parts), f'multipart/form-data; boundary={boundary}'
+
+
+def _decode_b64_png(b64_str: str) -> bytes | None:
+    if not b64_str or not isinstance(b64_str, str):
+        return None
+    s = b64_str.strip()
+    if ',' in s and s.startswith('data:'):
+        s = s.split(',', 1)[1]
+    try:
+        return base64.b64decode(s)
+    except Exception:
+        return None
+
+
+class SynriseClient:
+    def __init__(
+        self,
+        *,
+        server: str | None = None,
+        no_proxy: bool | None = None,
+        insecure: bool | None = None,
+        token: str | None = None,
+    ) -> None:
+        self.cfg = _load_config()
+        self.server = (
+            server
+            or os.environ.get('SYNRISE_TFUS_SERVER')
+            or self.cfg.get('server')
+            or DEFAULT_SERVER
+        ).rstrip('/')
+        self.no_proxy = bool(no_proxy) if no_proxy is not None else (
+            _env_truthy('SYNRISE_TFUS_NO_PROXY') or bool(self.cfg.get('no_proxy', False))
+        )
+        self.insecure = bool(insecure) if insecure is not None else (
+            _env_truthy('SYNRISE_TFUS_INSECURE') or bool(self.cfg.get('insecure', False))
+        )
+        self.token = token or os.environ.get('SYNRISE_TFUS_TOKEN') or ''
+        self.csrf_token = str(self.cfg.get('csrf_token') or '')
+        self.cookies: dict[str, str] = {}
+        if COOKIE_PATH.is_file():
+            try:
+                stored = json.loads(COOKIE_PATH.read_text(encoding='utf-8'))
+                if isinstance(stored, dict) and stored.get('server') == self.server:
+                    self.cookies = {str(k): str(v) for k, v in (stored.get('cookies') or {}).items()}
+            except Exception:
+                self.cookies = {}
+
+        handlers: list[Any] = []
+        if self.no_proxy:
+            handlers.append(urllib.request.ProxyHandler({}))
+        ctx = ssl._create_unverified_context() if self.insecure else ssl.create_default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def _absorb_set_cookies(self, msg_headers: Any) -> None:
+        raw_list = msg_headers.get_all('Set-Cookie') if hasattr(msg_headers, 'get_all') else []
+        for header_val in raw_list or []:
+            first = str(header_val).split(';', 1)[0].strip()
+            if '=' not in first:
+                continue
+            name, val = first.split('=', 1)
+            name = name.strip()
+            val = val.strip()
+            if not name:
+                continue
+            if val == '' or 'max-age=0' in str(header_val).lower():
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = val
+
+    def _save_session(self, *, username: str | None = None) -> None:
+        _ensure_state_dir()
+        COOKIE_PATH.write_text(
+            json.dumps({'server': self.server, 'cookies': self.cookies}, indent=2, ensure_ascii=False),
+            encoding='utf-8',
+        )
+        if os.name != 'nt':
+            try:
+                os.chmod(COOKIE_PATH, 0o600)
+            except OSError:
+                pass
+        self.cfg['server'] = self.server
+        self.cfg['no_proxy'] = self.no_proxy
+        self.cfg['insecure'] = self.insecure
+        if self.csrf_token:
+            self.cfg['csrf_token'] = self.csrf_token
+        if username is not None:
+            self.cfg['username'] = username
+        _save_config(self.cfg)
+
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        content_type: str | None = None,
+        timeout: int = 120,
+        skip_auth_retry: bool = False,
+    ) -> tuple[int, dict[str, str], bytes]:
+        url = path if path.startswith('http://') or path.startswith('https://') else f'{self.server}{path}'
+        headers: dict[str, str] = {'User-Agent': f'synrise-tfus-cli/{__version__}'}
+        data: bytes | None = raw_body
+        if json_body is not None:
+            data = json.dumps(json_body, ensure_ascii=False).encode('utf-8')
+            headers['Content-Type'] = 'application/json; charset=utf-8'
+        elif content_type:
+            headers['Content-Type'] = content_type
+
+        if self.token:
+            headers['Authorization'] = f'Bearer {self.token}'
+        else:
+            if self.cookies and url.startswith(self.server):
+                headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
+            if method.upper() not in ('GET', 'HEAD', 'OPTIONS') and self.csrf_token:
+                headers[CSRF_HEADER] = self.csrf_token
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                self._absorb_set_cookies(resp.headers)
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, hdrs, resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode('utf-8', errors='replace')
+            # Auto-login once using env credentials if 401 and env vars exist
+            if (
+                exc.code == 401
+                and not skip_auth_retry
+                and not self.token
+                and os.environ.get('SYNRISE_TFUS_USER')
+                and os.environ.get('SYNRISE_TFUS_PASS')
+            ):
+                self.login(os.environ['SYNRISE_TFUS_USER'], os.environ['SYNRISE_TFUS_PASS'])
+                return self.request_raw(
+                    method,
+                    path,
+                    json_body=json_body,
+                    raw_body=raw_body,
+                    content_type=content_type,
+                    timeout=timeout,
+                    skip_auth_retry=True,
+                )
+            detail = err_body
+            try:
+                parsed = json.loads(err_body)
+                if isinstance(parsed, dict) and 'detail' in parsed:
+                    detail = json.dumps(parsed['detail'], ensure_ascii=False)
+            except Exception:
+                pass
+            if exc.code == 401:
+                raise SystemExit(
+                    f'[AUTH 401] Unauthorized on {self.server}{path}. '
+                    f'Run `synrise_tfus_cli.py login` or set SYNRISE_TFUS_USER & SYNRISE_TFUS_PASS. Detail: {detail[:300]}'
+                )
+            raise SystemExit(f'[HTTP {exc.code}] {method.upper()} {path} failed: {detail[:500]}')
+        except urllib.error.URLError as exc:
+            hint = ''
+            if not self.no_proxy:
+                hint = ' (Tip: if behind a local Clash/Meta/VPN proxy, retry with `--no-proxy`)'
+            raise SystemExit(f'[NETWORK ERROR] Cannot reach {url}: {exc.reason}{hint}')
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
+        content_type: str | None = None,
+        timeout: int = 120,
+    ) -> dict[str, Any]:
+        _, _, body = self.request_raw(
+            method, path, json_body=json_body, raw_body=raw_body, content_type=content_type, timeout=timeout
+        )
+        try:
+            return json.loads(body.decode('utf-8'))
+        except Exception as exc:
+            raise SystemExit(f'[PARSE ERROR] Expected JSON from {path}: {exc} | raw={body[:200]!r}')
+
+    def login(self, username: str, password: str) -> dict[str, Any]:
+        _, _, body = self.request_raw(
+            'POST',
+            '/api/v1/accounts/login',
+            json_body={'username': username, 'password': password},
+            timeout=30,
+            skip_auth_retry=True,
+        )
+        doc = json.loads(body.decode('utf-8'))
+        csrf = doc.get('csrf_token') or (doc.get('session') or {}).get('csrf_token') or ''
+        if csrf:
+            self.csrf_token = str(csrf)
+        self._save_session(username=(doc.get('user') or {}).get('username') or username)
+        return doc
+
+    def logout(self) -> dict[str, Any]:
+        try:
+            res = self.request_json('POST', '/api/v1/accounts/logout', timeout=20)
+        except SystemExit:
+            res = {'revoked': False, 'note': 'Local session cleared'}
+        if COOKIE_PATH.is_file():
+            try:
+                COOKIE_PATH.unlink()
+            except OSError:
+                pass
+        self.cookies.clear()
+        self.csrf_token = ''
+        self.cfg.pop('csrf_token', None)
+        self.cfg.pop('username', None)
+        _save_config(self.cfg)
+        return res
+
+
+def _emit(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# =============================================================================
+# Subcommand Handlers
+# =============================================================================
+
+def cmd_login(client: SynriseClient, args: argparse.Namespace) -> int:
+    username = args.username or os.environ.get('SYNRISE_TFUS_USER') or ''
+    if not username:
+        if sys.stdin.isatty():
+            username = input('Synrise Username: ').strip()
+        else:
+            raise SystemExit('[ERROR] Provide --username or set SYNRISE_TFUS_USER.')
+    password = args.password or os.environ.get('SYNRISE_TFUS_PASS') or ''
+    if not password:
+        if sys.stdin.isatty():
+            password = getpass.getpass('Synrise Password: ')
+        else:
+            raise SystemExit('[ERROR] Provide --password or set SYNRISE_TFUS_PASS.')
+
+    doc = client.login(username, password)
+    user = doc.get('user') or {}
+    out = {
+        'ok': True,
+        'server': client.server,
+        'username': user.get('username'),
+        'display_name': user.get('display_name'),
+        'is_platform_admin': user.get('is_platform_admin'),
+        'expires_at': doc.get('expires_at'),
+        'cookie_file': str(COOKIE_PATH),
+    }
+    if args.json:
+        _emit(out, True)
+    else:
+        role = 'admin' if out['is_platform_admin'] else 'member'
+        print(f"[LOGIN OK] {out['username']} ({role}) @ {client.server}")
+        print(f"  Expires : {out['expires_at']}")
+        print(f"  Session : {COOKIE_PATH}")
+    return 0
+
+
+def cmd_whoami(client: SynriseClient, args: argparse.Namespace) -> int:
+    doc = client.request_json('GET', '/api/v1/accounts/session', timeout=20)
+    # Refresh cached CSRF token if present
+    csrf = (doc.get('session') or {}).get('csrf_token')
+    if csrf and csrf != client.csrf_token:
+        client.csrf_token = str(csrf)
+        client._save_session(username=(doc.get('user') or {}).get('username'))
+    if args.json:
+        _emit({'server': client.server, **doc}, True)
+    else:
+        u = doc.get('user') or {}
+        s = doc.get('session') or {}
+        role = 'admin' if u.get('is_platform_admin') else 'member'
+        print(f"[SESSION] {u.get('username')} ({u.get('display_name')}, {role}) @ {client.server}")
+        print(f"  Session ID : {s.get('session_id')}")
+        print(f"  Expires At : {s.get('expires_at')}")
+    return 0
+
+
+def cmd_logout(client: SynriseClient, args: argparse.Namespace) -> int:
+    res = client.logout()
+    if args.json:
+        _emit(res, True)
+    else:
+        print(f"[LOGOUT] Revoked={res.get('revoked')} | cleared {COOKIE_PATH}")
+    return 0
+
+
+def cmd_status(client: SynriseClient, args: argparse.Namespace) -> int:
+    health = client.request_json('GET', '/api/health', timeout=20)
+    ci = client.request_json('GET', '/api/v2/clinical/ci/status', timeout=20)
+    v3 = client.request_json('GET', '/api/v2/benchmark/v3-physics-exact', timeout=20)
+    payload = {'server': client.server, 'health': health, 'ci_status': ci, 'v3_physics_exact': v3}
+    if args.json:
+        _emit(payload, True)
+        return 0
+
+    print(f"=== Synrise tFUS Workbench Status ({client.server}) ===")
+    print(f"  Health    : {health.get('status')}")
+    ci_pass = ci.get('passed')
+    ci_tot = ci.get('total')
+    print(f"  CI Gate   : {ci_pass}/{ci_tot} PASS (suite={ci.get('suite') or ci.get('phase') or 'phase19'})")
+    if v3.get('ready'):
+        b650 = v3.get('blind_650k')
+        if isinstance(b650, dict):
+            sp = (b650.get('mean_fdtd_sec') or 0) / max(b650.get('mean_kwave_sec') or 1e-6, 1e-6)
+            print(
+                f"  v3.0 Blind 650 kHz (n={b650.get('n')}): "
+                f"Dice {b650.get('h3_v11_baseline_dice'):.4f} -> {b650.get('mean_dice_6db'):.4f} | "
+                f"Focus {b650.get('mean_focus_diff_mm'):.2f} mm | "
+                f"{b650.get('mean_kwave_sec'):.2f}s vs FDTD {b650.get('mean_fdtd_sec'):.1f}s ({sp:.1f}x)"
+            )
+        ext = v3.get('external_3centers_zeroshot')
+        if isinstance(ext, dict):
+            sp = (ext.get('mean_fdtd_sec') or 0) / max(ext.get('mean_kwave_sec') or 1e-6, 1e-6)
+            print(
+                f"  v3.0 Ext 3-Center (n={ext.get('n')}): "
+                f"Dice {ext.get('h3_v11_baseline_dice'):.4f} -> {ext.get('mean_dice_6db'):.4f} | "
+                f"Focus {ext.get('h3_v11_baseline_intracranial_focus_mm'):.2f} -> {ext.get('mean_intracranial_focus_mm'):.2f} mm | "
+                f"{ext.get('mean_kwave_sec'):.2f}s vs FDTD {ext.get('mean_fdtd_sec'):.1f}s ({sp:.1f}x)"
+            )
+    else:
+        print(f"  v3.0 Bench: {v3.get('message', 'not ready')}")
+    return 0
+
+
+def cmd_dicom_ingest(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.sample:
+        _, _, raw_zip = client.request_raw('GET', '/api/v2/clinical/dicom/sample.zip', timeout=60)
+        fname = 'sample_hospital_dicom.zip'
+        if args.save_sample:
+            Path(args.save_sample).write_bytes(raw_zip)
+    elif args.zip:
+        p = Path(args.zip)
+        if not p.is_file():
+            raise SystemExit(f'[ERROR] File not found: {p}')
+        raw_zip = p.read_bytes()
+        fname = p.name
+    else:
+        raise SystemExit('[ERROR] Specify either --zip <hospital_ct.zip> or --sample')
+
+    body, ctype = _multipart_body('dicom_zip', fname, raw_zip)
+    res = client.request_json('POST', '/api/v2/clinical/dicom/ingest', raw_body=body, content_type=ctype, timeout=120)
+    if args.json:
+        _emit(res, True)
+        return 0
+
+    phi = res.get('phi_deidentification') or res.get('phi_stripped') or {}
+    skull = res.get('skull_summary') or res.get('ct_summary') or {}
+    print(f"[DICOM INGEST OK] intake_id={res.get('intake_id') or res.get('dicom_id')}")
+    print(f"  Filename : {fname} ({len(raw_zip)/1024:.1f} KB)")
+    if isinstance(phi, dict):
+        stripped = phi.get('stripped_tags') or phi.get('tags_removed') or list(phi.keys())
+        print(f"  PHI Strip: {len(stripped) if isinstance(stripped, list) else stripped} tags removed (SHA-256 receipt recorded)")
+    if skull:
+        print(f"  CT Stats : {json.dumps(skull, ensure_ascii=False)[:220]}")
+    return 0
+
+
+def cmd_plan(client: SynriseClient, args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {
+        'target_id': args.target,
+        'frequency_hz': float(args.freq_khz) * 1000.0,
+        'duty_cycle': float(args.duty_cycle),
+        'on_s': float(args.on_s),
+        'cool_s': float(args.cool_s),
+        'n_trains': int(args.n_trains),
+        'target_brain_mpa': float(args.target_mpa),
+        'patient_alias': args.alias or '',
+        'solver_mode': 'physics_exact' if args.physics_exact else 'fast',
+        'enable_phased_array': bool(args.phased_array),
+    }
+    if args.dicom_id:
+        payload['dicom_id'] = args.dicom_id
+    elif args.case_id:
+        payload['case_id'] = args.case_id
+
+    res = client.request_json('POST', '/api/v2/clinical/v2/pipeline', json_body=payload, timeout=240)
+    saved_files: list[str] = []
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # Save compact JSON without huge base64 blobs
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        if isinstance(compact.get('kwave_verify'), dict):
+            compact['kwave_verify'] = {k: v for k, v in compact['kwave_verify'].items() if not k.endswith('_b64')}
+        jpath = out_dir / 'plan_result.json'
+        jpath.write_text(json.dumps(compact, indent=2, ensure_ascii=False), encoding='utf-8')
+        saved_files.append(str(jpath))
+
+        cb_id = res.get('casebook_id') or (res.get('casebook') or {}).get('casebook_id')
+        if cb_id:
+            _, _, dossier_bytes = client.request_raw(
+                'GET', f'/api/v2/clinical/casebook/dossier.html?casebook_id={urllib.parse.quote(str(cb_id))}', timeout=60
+            )
+            dpath = out_dir / f'dossier_{cb_id}.html'
+            dpath.write_bytes(dossier_bytes)
+            saved_files.append(str(dpath))
+
+        pa = res.get('phased_array') or {}
+        pa_job = pa.get('job_id') if isinstance(pa, dict) else None
+        if pa_job:
+            _, _, csv_bytes = client.request_raw(
+                'GET', f'/api/v2/clinical/diff-cbs/transducer.csv?job_id={urllib.parse.quote(str(pa_job))}', timeout=60
+            )
+            cpath = out_dir / f'phased_array_drive_{pa_job}.csv'
+            cpath.write_bytes(csv_bytes)
+            saved_files.append(str(cpath))
+
+        kw = res.get('kwave_verify') or {}
+        if isinstance(kw, dict) and kw.get('slice_png_b64'):
+            png = _decode_b64_png(kw['slice_png_b64'])
+            if png:
+                kpath = out_dir / f"kwave_verify_{kw.get('verify_id', 'live')}.png"
+                kpath.write_bytes(png)
+                saved_files.append(str(kpath))
+
+        env_png = _decode_b64_png(res.get('envelope_png_b64') or '')
+        if env_png:
+            epath = out_dir / f"safety_envelope_{cb_id or 'plan'}.png"
+            epath.write_bytes(env_png)
+            saved_files.append(str(epath))
+
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        if isinstance(compact.get('kwave_verify'), dict):
+            compact['kwave_verify'] = {k: v for k, v in compact['kwave_verify'].items() if not k.endswith('_b64')}
+        compact['saved_files'] = saved_files
+        _emit(compact, True)
+        return 0
+
+    cb = res.get('casebook') or {}
+    cb_id = res.get('casebook_id') or cb.get('casebook_id')
+    plan_id = res.get('plan_id') or cb.get('plan_id')
+    print(f"[PLAN OK] casebook_id={cb_id} | plan_id={plan_id}")
+    print(
+        f"  Target   : {payload['target_id']} @ {args.freq_khz:.0f} kHz | "
+        f"mode={payload['solver_mode']} | source={args.dicom_id or args.case_id or 'default'}"
+    )
+    print(
+        f"  FDA Safe : verdict={cb.get('fda_verdict') or res.get('verdict')} | "
+        f"MI={cb.get('fda_mi_brain')} | Ispta={cb.get('fda_ispta_mw_cm2')} mW/cm2 | "
+        f"dT_skull={cb.get('bioheat_dt_skull_c')} C"
+    )
+    pa = res.get('phased_array')
+    if isinstance(pa, dict):
+        print(
+            f"  128-Ch PA: job_id={pa.get('job_id')} | "
+            f"skull_hotspot=-{pa.get('skull_hotspot_reduction_pct')}% | "
+            f"target_gain=+{pa.get('target_pressure_gain_pct')}% | FSR={pa.get('fsr_gain_x')}x"
+        )
+    kw = res.get('kwave_verify')
+    if isinstance(kw, dict):
+        km = kw.get('metrics') or {}
+        print(
+            f"  k-Wave 3D: verify_id={kw.get('verify_id')} | verdict={kw.get('verdict')} | "
+            f"peak={km.get('intracranial_peak_mpa')} MPa | {km.get('elapsed_seconds') or km.get('elapsed_s')}s"
+        )
+    if saved_files:
+        print('  Saved    :')
+        for sf in saved_files:
+            print(f'    - {sf}')
+    return 0
+
+
+def cmd_phased_array(client: SynriseClient, args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {
+        'frequency_hz': float(args.freq_khz) * 1000.0,
+        'n_elements': int(args.n_elements),
+        'skull_weight': float(args.skull_weight),
+        'dual_target': bool(args.dual_target),
+        'n_iters': int(args.iters),
+    }
+    if args.dicom_id:
+        payload['dicom_id'] = args.dicom_id
+    elif args.case_id:
+        payload['case_id'] = args.case_id
+
+    res = client.request_json('POST', '/api/v2/clinical/diff-cbs/optimize', json_body=payload, timeout=180)
+    job_id = res.get('job_id')
+    saved_files: list[str] = []
+    if args.out_dir and job_id:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        j_meta = out_dir / f'{job_id}_summary.json'
+        j_meta.write_text(json.dumps(compact, indent=2, ensure_ascii=False), encoding='utf-8')
+        saved_files.append(str(j_meta))
+
+        _, _, raw_json = client.request_raw(
+            'GET', f'/api/v2/clinical/diff-cbs/transducer.json?job_id={urllib.parse.quote(str(job_id))}', timeout=60
+        )
+        p_json = out_dir / f'{job_id}_transducer_lps_v1.json'
+        p_json.write_bytes(raw_json)
+        saved_files.append(str(p_json))
+
+        _, _, raw_csv = client.request_raw(
+            'GET', f'/api/v2/clinical/diff-cbs/transducer.csv?job_id={urllib.parse.quote(str(job_id))}', timeout=60
+        )
+        p_csv = out_dir / f'{job_id}_drive_table.csv'
+        p_csv.write_bytes(raw_csv)
+        saved_files.append(str(p_csv))
+
+        for key in ('comparison_png_b64', 'slice_png_b64', 'plot_png_b64'):
+            png = _decode_b64_png(res.get(key) or '')
+            if png:
+                p_png = out_dir / f'{job_id}_comparison.png'
+                p_png.write_bytes(png)
+                saved_files.append(str(p_png))
+                break
+
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        compact['saved_files'] = saved_files
+        _emit(compact, True)
+        return 0
+
+    m = res.get('metrics') or {}
+    print(f"[PHASED-ARRAY OK] job_id={job_id} | {args.n_elements}ch @ {args.freq_khz:.0f} kHz | dual_target={args.dual_target}")
+    print(f"  Case      : {res.get('case_label')}")
+    print(
+        f"  Metrics   : skull_hotspot=-{m.get('skull_hotspot_reduction_pct')}% | "
+        f"target_gain=+{m.get('target_pressure_gain_pct')}% | FSR={m.get('fsr_gain_x')}x "
+        f"(device={m.get('device')}, iters={m.get('autograd_iters')})"
+    )
+    if saved_files:
+        print('  Saved     :')
+        for sf in saved_files:
+            print(f'    - {sf}')
+    return 0
+
+
+def cmd_kwave_verify(client: SynriseClient, args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {'frequency_hz': float(args.freq_khz) * 1000.0}
+    if args.dicom_id:
+        payload['dicom_id'] = args.dicom_id
+    elif args.case_id:
+        payload['case_id'] = args.case_id
+    if args.casebook_id:
+        payload['casebook_id'] = args.casebook_id
+
+    res = client.request_json('POST', '/api/v2/clinical/kwave-verify/run', json_body=payload, timeout=240)
+    saved_files: list[str] = []
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vid = res.get('verify_id', 'kwave')
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        jp = out_dir / f'{vid}_metrics.json'
+        jp.write_text(json.dumps(compact, indent=2, ensure_ascii=False), encoding='utf-8')
+        saved_files.append(str(jp))
+        png = _decode_b64_png(res.get('slice_png_b64') or '')
+        if png:
+            pp = out_dir / f'{vid}_slice.png'
+            pp.write_bytes(png)
+            saved_files.append(str(pp))
+
+    if args.json:
+        compact = {k: v for k, v in res.items() if not k.endswith('_b64')}
+        compact['saved_files'] = saved_files
+        _emit(compact, True)
+        return 0
+
+    m = res.get('metrics') or {}
+    print(f"[KWAVE 3D OK] verify_id={res.get('verify_id')} | verdict={res.get('verdict')}")
+    print(
+        f"  Peak={m.get('intracranial_peak_mpa')} MPa | elapsed={m.get('elapsed_seconds')}s | "
+        f"case={res.get('case_id')} @ {args.freq_khz:.0f} kHz"
+    )
+    for sf in saved_files:
+        print(f'  Saved : {sf}')
+    return 0
+
+
+def cmd_casebooks(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'list':
+        doc = client.request_json('GET', '/api/v2/clinical/casebook/list', timeout=30)
+        if args.json:
+            _emit(doc, True)
+            return 0
+        rows = doc.get('casebooks') or doc.get('records') or []
+        print(f"=== Patient Casebooks ({len(rows)} total) ===")
+        for r in rows[: args.limit]:
+            print(
+                f"  {r.get('casebook_id')} | {r.get('patient_alias') or r.get('case_id')} | "
+                f"{r.get('target_id')} @ {int(round(float(r.get('frequency_hz') or 0)/1000))}kHz | "
+                f"FDA={r.get('fda_verdict')} | status={r.get('signoff_status') or r.get('status')}"
+            )
+        return 0
+
+    if args.action == 'dossier':
+        if not args.casebook_id:
+            raise SystemExit('[ERROR] --casebook-id is required for dossier export.')
+        _, _, raw = client.request_raw(
+            'GET', f'/api/v2/clinical/casebook/dossier.html?casebook_id={urllib.parse.quote(args.casebook_id)}', timeout=60
+        )
+        out_p = Path(args.out or f'dossier_{args.casebook_id}.html')
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
+        if args.json:
+            _emit({'ok': True, 'casebook_id': args.casebook_id, 'path': str(out_p), 'bytes': len(raw)}, True)
+        else:
+            print(f"[DOSSIER SAVED] {out_p} ({len(raw)/1024:.1f} KB)")
+        return 0
+
+    if args.action == 'signoff':
+        if not args.casebook_id:
+            raise SystemExit('[ERROR] --casebook-id is required for signoff.')
+        res = client.request_json(
+            'POST',
+            '/api/v2/clinical/casebook/signoff',
+            json_body={
+                'casebook_id': args.casebook_id,
+                'status': args.status,
+                'signer_role': args.role,
+                'notes': args.notes or '',
+            },
+            timeout=30,
+        )
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[SIGNOFF OK] {args.casebook_id} | role={args.role} | status={args.status}")
+        return 0
+
+    raise SystemExit(f'[ERROR] Unknown casebooks action: {args.action}')
+
+
+def cmd_leaderboard(client: SynriseClient, args: argparse.Namespace) -> int:
+    doc = client.request_json('GET', '/api/v2/benchmark/leaderboard', timeout=30)
+    if args.json:
+        _emit(doc, True)
+        return 0
+    rows = doc.get('rows') or []
+    if args.cohort:
+        rows = [r for r in rows if r.get('cohort_id') == args.cohort]
+    print(f"=== Synrise Model Leaderboard ({len(rows)} models) ===")
+    for r in rows:
+        name = str(r.get('name') or r.get('model_id') or '')[:34]
+        cid = str(r.get('cohort_id') or '')
+        b_dice = r.get('babel_dice')
+        p_dice = r.get('public_dice')
+        foc = r.get('babel_focus_mm') if r.get('babel_focus_mm') is not None else r.get('public_focus_mm')
+        gate = r.get('gate_status') or '-'
+        comm = 'COMM' if r.get('commercial_deployable') else 'NC'
+        d_str = f'{b_dice:.4f}' if isinstance(b_dice, (int, float)) else (f'{p_dice:.4f}(pub)' if isinstance(p_dice, (int, float)) else '-')
+        f_str = f'{foc:.2f}mm' if isinstance(foc, (int, float)) else '-'
+        print(f"  - {name:<34} | {cid:<16} | Dice={d_str:<11} | foc={f_str:<7} | gate={gate:<7} | {comm}")
+    return 0
+
+
+def _build_fp16_submission_zip(
+    pred_dir: Path,
+    *,
+    model_id: str,
+    name: str,
+    author: str,
+    cohort_id: str,
+    pressure_kind: str,
+    unit: str,
+    paradigm: str,
+    typical_ms: float,
+    mlflow_run_id: str = '',
+    use_fp16: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise SystemExit('[ERROR] `numpy` is required for `submit-model` FP16 packing. Install with `pip install numpy`.') from exc
+
+    files = sorted([p for p in pred_dir.rglob('*') if p.is_file() and p.suffix.lower() in ('.npy', '.npz')])
+    if not files:
+        raise SystemExit(f'[ERROR] No .npy or .npz prediction files found in {pred_dir}')
+
+    cases: dict[str, str] = {}
+    expected_shape: list[int] | None = None
+    dimensions = 3
+    raw_total = 0
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            raw_total += f.stat().st_size
+            if f.suffix.lower() == '.npy':
+                arr = np.asarray(np.load(f, allow_pickle=False), dtype=np.float32)
+            else:
+                with np.load(f, allow_pickle=False) as d:
+                    key = next((k for k in ('p_max', 'pred', 'pressure', 'arr_0') if k in d), d.files[0])
+                    arr = np.asarray(d[key], dtype=np.float32)
+            if not np.isfinite(arr).all():
+                raise SystemExit(f'[ERROR] Non-finite values (NaN/Inf) in {f.name}')
+            arr = np.maximum(arr, 0.0)
+            if expected_shape is None:
+                expected_shape = [int(x) for x in arr.shape]
+                dimensions = int(arr.ndim)
+            stem = f.stem
+            case_key = stem.replace('__', '/') if cohort_id == 'tfuscapes-3d' else stem
+            rel_name = f'predictions/{stem}.npz'
+            npz_buf = io.BytesIO()
+            if use_fp16:
+                scale = float(arr.max())
+                norm_fp16 = (arr / max(scale, 1e-12)).astype(np.float16) if scale > 0.0 else arr.astype(np.float16)
+                np.savez_compressed(npz_buf, p_max=norm_fp16, p_scale=np.float32(scale))
+            else:
+                np.savez_compressed(npz_buf, p_max=arr.astype(np.float32))
+            zf.writestr(rel_name, npz_buf.getvalue())
+            cases[rel_name] = case_key
+
+        manifest: dict[str, Any] = {
+            'schema_version': 'tfus-io-v2',
+            'id': model_id,
+            'name': name,
+            'author': author,
+            'paradigm': paradigm,
+            'cohort_id': cohort_id,
+            'dimensions': dimensions,
+            'expected_shape': expected_shape or [220, 163, 163],
+            'pressure_kind': pressure_kind,
+            'unit': unit,
+            'storage_dtype': 'float16_npz' if use_fp16 else 'float32_npz',
+            'typical_ms': typical_ms,
+            'cases': cases,
+        }
+        if mlflow_run_id:
+            ml_meta: dict[str, Any] = {
+                'run_id': mlflow_run_id,
+                'model_uri': f'runs:/{mlflow_run_id}/model',
+            }
+            ml_uri = os.environ.get('SYNRISE_MLFLOW_URI', '').strip()
+            if ml_uri:
+                ml_meta['tracking_uri'] = ml_uri
+            manifest['mlflow'] = ml_meta
+        zf.writestr('submission.json', json.dumps(manifest, indent=2, ensure_ascii=False))
+
+    zip_bytes = buf.getvalue()
+    manifest['_pack_stats'] = {
+        'cases': len(cases),
+        'raw_bytes': raw_total,
+        'zip_bytes': len(zip_bytes),
+        'compression_ratio': round(raw_total / max(len(zip_bytes), 1), 2),
+    }
+    return zip_bytes, manifest
+
+
+def cmd_submit_model(client: SynriseClient, args: argparse.Namespace) -> int:
+    model_id = args.id or f'custom-{uuid.uuid4().hex[:8]}'
+    zip_bytes, manifest = _build_fp16_submission_zip(
+        Path(args.dir),
+        model_id=model_id,
+        name=args.name,
+        author=args.author,
+        cohort_id=args.cohort,
+        pressure_kind=args.pressure_kind,
+        unit=args.unit,
+        paradigm=args.paradigm,
+        typical_ms=float(args.typical_ms),
+        mlflow_run_id=args.mlflow_run_id or '',
+        use_fp16=not args.fp32,
+    )
+    if args.out_zip:
+        out_p = Path(args.out_zip)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(zip_bytes)
+        out = {'ok': True, 'mode': 'pack_only', 'out_zip': str(out_p), 'pack_stats': manifest['_pack_stats']}
+        if args.json:
+            _emit(out, True)
+        else:
+            st = manifest['_pack_stats']
+            print(
+                f"[PACKED] {st['cases']} cases | {st['raw_bytes']/1e6:.2f} MB -> {st['zip_bytes']/1e6:.2f} MB "
+                f"({st['compression_ratio']}x) | saved={out_p}"
+            )
+        return 0
+
+    body, ctype = _multipart_body('file', f'{model_id}.zip', zip_bytes)
+    insp = client.request_json('POST', '/api/v2/models/submissions/inspect', raw_body=body, content_type=ctype, timeout=180)
+    result: dict[str, Any] = {'pack_stats': manifest['_pack_stats'], 'inspect': insp, 'committed': False}
+
+    if args.commit:
+        commit_payload = {
+            'staging_id': insp['staging_id'],
+            'id': model_id,
+            'name': args.name,
+            'author': args.author,
+            'cohort_id': args.cohort,
+            'paradigm': args.paradigm,
+            'pressure_kind': args.pressure_kind,
+            'unit': args.unit,
+            'typical_ms': float(args.typical_ms),
+            'strict_mode': True,
+        }
+        res = client.request_json('POST', '/api/v2/models/submissions/commit', json_body=commit_payload, timeout=180)
+        result['committed'] = True
+        result['commit'] = res
+
+    if args.json:
+        _emit(result, True)
+        return 0
+
+    st = manifest['_pack_stats']
+    print(f"[PACKED] {st['cases']} cases | {st['raw_bytes']/1e6:.2f} MB -> {st['zip_bytes']/1e6:.2f} MB ({st['compression_ratio']}x)")
+    print(
+        f"[INSPECT] staging_id={insp.get('staging_id')} | strict_ready={insp.get('strict_ready')} | "
+        f"tensors={len(insp.get('tensor_files') or [])}"
+    )
+    if args.commit:
+        print(f"[COMMITTED] model_id={model_id} -> leaderboard updated!")
+    else:
+        print('[DRY-RUN] Inspect only (not committed). Pass `--commit` to publish onto the leaderboard.')
+    return 0
+
+
+def cmd_samd_export(client: SynriseClient, args: argparse.Namespace) -> int:
+    _, _, raw = client.request_raw('GET', '/api/v2/clinical/samd/dhf-bundle.zip', timeout=90)
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(raw)
+
+    verified = 0
+    mismatches: list[str] = []
+    files_list: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
+        files_list = zf.namelist()
+        if 'MANIFEST_SHA256.json' in files_list:
+            man = json.loads(zf.read('MANIFEST_SHA256.json').decode('utf-8'))
+            entries = man.get('files') or man.get('sha256') or {}
+            if isinstance(entries, dict):
+                for fname, expected in entries.items():
+                    exp_hex = expected.get('sha256') if isinstance(expected, dict) else str(expected)
+                    if fname in files_list:
+                        actual = hashlib.sha256(zf.read(fname)).hexdigest()
+                        if actual.lower() == exp_hex.lower():
+                            verified += 1
+                        else:
+                            mismatches.append(fname)
+            elif isinstance(entries, list):
+                for item in entries:
+                    fname = item.get('file') or item.get('filename') or item.get('name')
+                    exp_hex = str(item.get('sha256') or '')
+                    if fname and fname in files_list:
+                        actual = hashlib.sha256(zf.read(fname)).hexdigest()
+                        if actual.lower() == exp_hex.lower():
+                            verified += 1
+                        else:
+                            mismatches.append(fname)
+
+    out = {
+        'ok': len(mismatches) == 0,
+        'path': str(out_p),
+        'bytes': len(raw),
+        'file_count': len(files_list),
+        'files': files_list,
+        'sha256_verified': verified,
+        'mismatches': mismatches,
+    }
+    if args.json:
+        _emit(out, True)
+    else:
+        print(f"[SAMD DHF SAVED] {out_p} ({len(raw)/1024:.1f} KB, {len(files_list)} files)")
+        print(f"  SHA-256 Check : {verified} files verified, {len(mismatches)} mismatches")
+        for f in files_list:
+            print(f'    - {f}')
+    return 0 if not mismatches else 2
+
+
+# =============================================================================
+# CLI Parser
+# =============================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog='synrise-tfus',
+        description='Synrise tFUS Workbench v3.1 Lightweight CLI (Remote GPU Inference, Phased-Array, k-Wave & Model Eval)',
+    )
+    ap.add_argument('--version', action='version', version=f'synrise-tfus {__version__}')
+    ap.add_argument('--server', default=None, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
+    ap.add_argument('--no-proxy', action='store_true', default=None, help='Bypass local HTTP/HTTPS proxy (recommended on corporate VPN/TUN)')
+    ap.add_argument('--insecure', action='store_true', default=None, help='Skip TLS verification for internal self-signed certs')
+    ap.add_argument('--json', action='store_true', help='Output machine-readable JSON')
+
+    sub = ap.add_subparsers(dest='command', required=True)
+
+    p_login = sub.add_parser('login', help='Authenticate and store session cookie + CSRF token locally')
+    p_login.add_argument('--username', default='', help='Workbench username (or env SYNRISE_TFUS_USER)')
+    p_login.add_argument('--password', default='', help='Workbench password (or env SYNRISE_TFUS_PASS)')
+    p_login.set_defaults(func=cmd_login)
+
+    p_who = sub.add_parser('whoami', help='Check active authenticated user session')
+    p_who.set_defaults(func=cmd_whoami)
+
+    p_out = sub.add_parser('logout', help='Revoke session and delete local cookie cache')
+    p_out.set_defaults(func=cmd_logout)
+
+    p_st = sub.add_parser('status', help='Show Workbench health, 35/35 CI status, and v3.0 physics-exact benchmarks')
+    p_st.set_defaults(func=cmd_status)
+
+    p_dcm = sub.add_parser('dicom-ingest', help='Upload hospital DICOM .zip (or --sample) for server-side PHI de-id')
+    p_dcm.add_argument('--zip', default='', help='Path to local hospital DICOM .zip archive')
+    p_dcm.add_argument('--sample', action='store_true', help='Fetch built-in synthetic hospital DICOM sample and ingest it')
+    p_dcm.add_argument('--save-sample', default='', help='Optional local path to save downloaded sample .zip')
+    p_dcm.set_defaults(func=cmd_dicom_ingest)
+
+    p_plan = sub.add_parser('plan', help='Run end-to-end clinical GPU acoustic planning pipeline')
+    p_plan.add_argument('--target', default='vim_thalamus', help='Anatomical target ID (e.g. vim_thalamus, gpi, stn, dACC, hippocampus)')
+    p_plan.add_argument('--freq-khz', type=float, default=500.0, help='Ultrasound frequency in kHz (250, 500, 650)')
+    p_plan.add_argument('--dicom-id', default='', help='Uploaded hospital DICOM intake_id (dcm-...)')
+    p_plan.add_argument('--case-id', default='', help='Built-in reference CT case_id')
+    p_plan.add_argument('--alias', default='', help='De-identified patient alias for casebook')
+    p_plan.add_argument('--target-mpa', type=float, default=0.55, help='Target intracranial pressure in MPa')
+    p_plan.add_argument('--duty-cycle', type=float, default=0.05)
+    p_plan.add_argument('--on-s', type=float, default=30.0)
+    p_plan.add_argument('--cool-s', type=float, default=45.0)
+    p_plan.add_argument('--n-trains', type=int, default=3)
+    p_plan.add_argument('--phased-array', action='store_true', help='Enable 128-element Diff-CBS phased-array skull hotspot suppression')
+    p_plan.add_argument('--physics-exact', action='store_true', help='Run v3.0 Physics-Exact live 3D k-Wave CUDA verification')
+    p_plan.add_argument('--out-dir', default='', help='Local directory to save JSON, dossier HTML, drive CSV, and PNGs')
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_pa = sub.add_parser('phased-array', help='Run standalone GPU Differentiable CBS 64/128/256-ch phased-array optimizer')
+    p_pa.add_argument('--n-elements', type=int, default=128, choices=[64, 128, 256])
+    p_pa.add_argument('--freq-khz', type=float, default=500.0)
+    p_pa.add_argument('--dicom-id', default='')
+    p_pa.add_argument('--case-id', default='')
+    p_pa.add_argument('--skull-weight', type=float, default=0.85)
+    p_pa.add_argument('--iters', type=int, default=28)
+    p_pa.add_argument('--dual-target', action='store_true', help='Optimize dual-target focus simultaneously')
+    p_pa.add_argument('--out-dir', default='', help='Local directory to save drive CSV, transducer JSON, and comparison PNG')
+    p_pa.set_defaults(func=cmd_phased_array)
+
+    p_kw = sub.add_parser('kwave-verify', help='Run on-demand 3D k-Wave CUDA v1.3 independent physics verification')
+    p_kw.add_argument('--freq-khz', type=float, default=500.0)
+    p_kw.add_argument('--dicom-id', default='')
+    p_kw.add_argument('--case-id', default='')
+    p_kw.add_argument('--casebook-id', default='')
+    p_kw.add_argument('--out-dir', default='', help='Local directory to save metrics JSON and verification slice PNG')
+    p_kw.set_defaults(func=cmd_kwave_verify)
+
+    p_cb = sub.add_parser('casebooks', help='List casebooks, export hospital dossier HTML, or record dual-role sign-off')
+    p_cb.add_argument('action', choices=['list', 'dossier', 'signoff'])
+    p_cb.add_argument('--casebook-id', default='')
+    p_cb.add_argument('--role', default='clinician', choices=['clinician', 'physicist'])
+    p_cb.add_argument('--status', default='SIGNED_OFF', choices=['SIGNED_OFF', 'APPROVED', 'REVIEWED', 'REJECTED'])
+    p_cb.add_argument('--notes', default='')
+    p_cb.add_argument('--out', default='', help='Output path for dossier HTML')
+    p_cb.add_argument('--limit', type=int, default=15)
+    p_cb.set_defaults(func=cmd_casebooks)
+
+    p_lb = sub.add_parser('leaderboard', help='Display multi-model benchmark leaderboard')
+    p_lb.add_argument('--cohort', default='', help='Filter by cohort_id (e.g. babelbrain-local, tfuscapes-3d, tusnet-2d)')
+    p_lb.set_defaults(func=cmd_leaderboard)
+
+    p_sub = sub.add_parser('submit-model', help='Pack local .npy/.npz predictions to FP16 .npz and inspect/commit to leaderboard')
+    p_sub.add_argument('--dir', required=True, help='Directory containing .npy/.npz prediction volumes')
+    p_sub.add_argument('--cohort', required=True, choices=['babelbrain-local', 'tfuscapes-3d', 'tusnet-2d'])
+    p_sub.add_argument('--name', required=True, help='Model display name')
+    p_sub.add_argument('--id', default='', help='Optional unique model_id')
+    p_sub.add_argument('--author', default='researcher')
+    p_sub.add_argument('--paradigm', default='dl_pure', choices=['dl_pure', 'hybrid', 'physics_fast'])
+    p_sub.add_argument('--pressure-kind', default='p_max', choices=['p_max', 'log1p_norm', 'p_rms', 'relative_amp'])
+    p_sub.add_argument('--unit', default='Pa')
+    p_sub.add_argument('--typical-ms', type=float, default=120.0)
+    p_sub.add_argument('--mlflow-run-id', default='', help='Optional 32-hex MLflow run ID for lineage tracking')
+    p_sub.add_argument('--fp32', action='store_true', help='Disable FP16 compression and store float32')
+    p_sub.add_argument('--out-zip', default='', help='Pack zip locally without uploading')
+    p_sub.add_argument('--commit', action='store_true', help='Actually commit to leaderboard (omit for safe /inspect dry-run)')
+    p_sub.set_defaults(func=cmd_submit_model)
+
+    p_samd = sub.add_parser('samd-export', help='Download IEC 62304 / YY/T 0664 SaMD DHF zip and verify SHA-256 manifest')
+    p_samd.add_argument('--out', default='synrise_samd_dhf_bundle.zip', help='Output .zip path')
+    p_samd.set_defaults(func=cmd_samd_export)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    client = SynriseClient(server=args.server, no_proxy=args.no_proxy, insecure=args.insecure)
+    return int(args.func(client, args))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

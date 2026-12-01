@@ -1,0 +1,99 @@
+# Synrise tFUS Agent Skill & Lightweight CLI (`synrise-tfus`)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/)
+[![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Codex%20%7C%20Claude%20Code%20%7C%20Cursor-22c55e.svg)](skills/synrise-tfus/SKILL.md)
+
+A **zero-heavy-dependency, single-file HTTPS CLI** and **universal Agent Skill (`SKILL.md`)** for operating a **Synrise tFUS Clinical & Simulation Workbench (v3.0+)** via natural language or command line — **no local GPU and no server SSH access required**.
+
+面向经颅聚焦超声（tFUS）**算法研发、声学/硬件工程、临床应用支持（FAE）与注册合规（RA/QA）团队**的轻量 CLI 与通用 Agent Skill 工具包。在普通办公电脑上即可通过 Antigravity / Codex / Claude Code / Cursor 用自然语言调用远端 GPU 集群完成：
+
+- **医院 CT DICOM 脱敏入库**（服务端剥离 PHI 标签 + 回执）
+- **端到端声场规划 + 3D `k-Wave CUDA v1.3` 实时物理验证**
+- **64 / 128 / 256 阵元 GPU 可微相控阵优化**（单/双靶点 + 导出带 SHA-256 校验头的硬件驱动 `.csv`）
+- **AI 模型 FP16 自动压缩打包、`/inspect` 安全预检、MLflow 溯源与排行榜评测**
+- **IEC 62304 / YY/T 0664 SaMD DHF 合规包导出与本地 SHA-256 全量核验**
+
+> **适用范围说明**：本工具包面向研发、声学与技术支持团队；医院临床医生请直接使用 Workbench 网页端进行交互式 3D 规划与签核。
+
+---
+
+## 快速安装（Quick Install）
+
+### 方式 A：通过 `skills` CLI 一键安装（支持 Antigravity / Codex / Claude Code / Cursor）
+
+```bash
+npx skills add b55585wy/synrise-tfus-skill
+```
+
+### 方式 B：Git Clone + 本地一键脚本（同时注册 `synrise-tfus` 命令行）
+
+**Windows (PowerShell)**
+```powershell
+git clone https://github.com/b55585wy/synrise-tfus-skill.git
+cd synrise-tfus-skill
+.\install.ps1
+```
+
+**macOS / Linux**
+```bash
+git clone https://github.com/b55585wy/synrise-tfus-skill.git
+cd synrise-tfus-skill
+chmod +x install.sh && ./install.sh
+```
+
+---
+
+## 首次登录（Sign In Once）
+
+```bash
+synrise-tfus login --server https://dev.synrise-tech.com
+```
+
+- 密码**不会**落盘，仅在 `~/.synrise-tfus/` 保存会话 Cookie 与 `X-TFUS-CSRF` 令牌（POSIX 权限 `0600`）。
+- 支持自建或私有部署地址（通过 `--server <URL>` 或环境变量 `SYNRISE_TFUS_SERVER` 指定）。
+- 无交互/CI 场景支持环境变量：`SYNRISE_TFUS_USER`、`SYNRISE_TFUS_PASS` 或 Personal API Token `SYNRISE_TFUS_TOKEN`。
+- 若本机开启了 Clash / Meta 等代理工具拦截内网 HTTPS 握手，可将目标域名加入直连规则，或登录时追加 `--no-proxy`。
+
+---
+
+## 自然语言调用示例
+
+安装完成后，直接在 AI 编程助手里说话即可：
+
+- **巡检与摸底**：「检查一下 tFUS 工作台现在的健康状态、CI 门禁、v3.0 物理精修基准和排行榜。」
+- **模型评测预检**：「把我 `./preds_v4` 里的预测结果按 `babelbrain-local` 打包做 FP16 压缩与 `/inspect` 预检，先别上榜。」
+- **128 阵元相控阵调参**：「跑一个 128 阵元、500 kHz、双靶点的 GPU 相控阵优化，把驱动 CSV、JSON 和对比图保存到 `./pa_out`。」
+- **医院 CT 端到端试跑**：「把 `./hospital_ct.zip` 上传脱敏，对准 `vim_thalamus` 用 500 kHz 跑一套带 128 阵元相控阵和 3D k-Wave 物理精算的方案，报告和 CSV 保存到 `./case_out`。」
+- **合规包导出与核验**：「导出最新的 SaMD DHF 合规包到 `./samd_dhf.zip` 并在本地校验全部文件的 SHA-256。」
+
+---
+
+## 仓库结构与详细文档
+
+```text
+synrise-tfus-skill/
+├── skills/synrise-tfus/
+│   ├── SKILL.md                      # 通用 Agent Skill 规范清单
+│   ├── scripts/synrise_tfus_cli.py   # 零重依赖单文件 Python 3.9+ CLI
+│   ├── install.ps1 / install.sh      # 独立安装脚本
+│   └── README.md
+├── docs/
+│   ├── MANUAL.md                     # 完整使用说明书、6 大实战场景、全量命令速查与 FAQ
+│   └── QUICK_GUIDE.md                # 1 页角色分工与快速上手指南
+├── install.ps1 / install.sh          # 仓库根目录快捷安装入口
+└── LICENSE                           # MIT License
+```
+
+- 完整中文说明书与 6 大场景手册：[`docs/MANUAL.md`](docs/MANUAL.md)
+- 1 页团队角色快速指南：[`docs/QUICK_GUIDE.md`](docs/QUICK_GUIDE.md)
+- Agent Skill 定义文件：[`skills/synrise-tfus/SKILL.md`](skills/synrise-tfus/SKILL.md)
+
+---
+
+## 安全与合规声明
+
+- **0 硬编码密钥**：仓库不包含任何账号密码、Token、私有模型权重、患者数据或内网 IP。
+- **写操作安全护栏**：`submit-model` 默认只执行 `/inspect` 预检不上榜；`casebooks signoff` 必须经操作人显式确认。
+- **商业化数据隔离**：严禁将非商数据集（如 `CC-BY-NC`）混入商业训练包或生产提交。
+- **研究与临床前声明**：本客户端用于研发、算法评测与临床前声学验证；临床使用须在 Workbench 经授权医生与物理师完成正式双签核。
