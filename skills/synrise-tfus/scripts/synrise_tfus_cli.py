@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synrise tFUS Workbench Lightweight CLI (v3.1) — Single-File Zero-Heavy-Dependency Client.
+"""Synrise tFUS Workbench Lightweight CLI (v3.4) — Single-File Zero-Heavy-Dependency Client.
 
 Designed for both human R&D engineers and AI Coding Agents (Antigravity / Codex / Claude Code / Cursor).
 Connects to Synrise tFUS Workbench over HTTPS (cookie session + X-TFUS-CSRF or Bearer PAT)
@@ -35,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.3.1'
+__version__ = '3.4.0'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -1844,6 +1844,96 @@ def cmd_download_template(client: SynriseClient, args: argparse.Namespace) -> in
     return 0
 
 
+def cmd_run_custom(client: SynriseClient, args: argparse.Namespace) -> int:
+    if args.action == 'list':
+        res = client.request_json('GET', '/api/v2/multimodal/custom/jobs', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            jobs = res.get('jobs') or []
+            print(f'=== Custom Multimodal GPU Runs ({len(jobs)}) ===')
+            for j in jobs[:15]:
+                print(
+                    f"  {j.get('job_id')} | {j.get('status'):<10} | {j.get('device','-'):<7} | "
+                    f"modalities={j.get('detected_modalities')} | metrics={json.dumps(j.get('eval_metrics') or {}, ensure_ascii=False)[:100]}"
+                )
+        return 0
+
+    if args.action == 'status':
+        if not args.job_id:
+            raise SystemExit('[ERROR] --job-id is required for `run-custom status`.')
+        res = client.request_json('GET', f'/api/v2/multimodal/custom/jobs/{urllib.parse.quote(args.job_id)}', timeout=30)
+        if args.json:
+            _emit(res, True)
+        else:
+            print(f"[CUSTOM RUN {str(res.get('status')).upper()}] {res.get('job_id')} | device={res.get('device')} | modalities={res.get('detected_modalities')}")
+            print(f"  Metrics : {json.dumps(res.get('eval_metrics') or {}, ensure_ascii=False)}")
+            if res.get('error'):
+                print(f"  Error   : {res.get('error')}")
+        return 0
+
+    # start
+    if not args.dataset or not args.model:
+        raise SystemExit('[ERROR] Both --dataset <path> and --model <path> are required for `run-custom start`.')
+    ds_p, mod_p = Path(args.dataset), Path(args.model)
+    if not ds_p.exists():
+        raise SystemExit(f'[ERROR] Dataset path not found: {ds_p}')
+    if not mod_p.exists():
+        raise SystemExit(f'[ERROR] Model path not found: {mod_p}')
+
+    ds_raw = _zip_local_dir(ds_p) if ds_p.is_dir() else ds_p.read_bytes()
+    ds_name = f'{ds_p.name}.zip' if ds_p.is_dir() else ds_p.name
+    mod_raw = _zip_local_dir(mod_p) if mod_p.is_dir() else mod_p.read_bytes()
+    mod_name = f'{mod_p.name}.zip' if mod_p.is_dir() else mod_p.name
+
+    # Fast local AST pre-flight before uploading
+    local_errs = _local_model_preflight(mod_p, mod_raw if mod_name.endswith('.zip') else None)
+    if local_errs:
+        raise SystemExit(f'[LOCAL PREFLIGHT FAILED] {"; ".join(local_errs)}')
+
+    fields = {
+        'entry_script': args.entry or '',
+        'allow_noncommercial_research': 'true' if args.allow_noncommercial_research else 'false',
+        'timeout_s': str(args.timeout_s),
+    }
+    files = [
+        ('dataset_file', ds_name, ds_raw, 'application/zip' if ds_name.endswith('.zip') else 'application/octet-stream'),
+        ('model_file', mod_name, mod_raw, 'application/zip' if mod_name.endswith('.zip') else 'application/octet-stream'),
+    ]
+    body, mtype = _multipart_form(fields, files)
+    res = client.request_json('POST', '/api/v2/multimodal/custom/run', raw_body=body, content_type=mtype, timeout=180)
+    jid = res.get('job_id')
+
+    if args.wait and jid:
+        for _ in range(120):
+            time.sleep(1.2)
+            res = client.request_json('GET', f'/api/v2/multimodal/custom/jobs/{urllib.parse.quote(str(jid))}', timeout=30)
+            if res.get('status') in ('completed', 'failed'):
+                break
+
+    saved_zip = ''
+    if args.out_dir and jid and res.get('status') == 'completed':
+        od = Path(args.out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        _, _, zraw = client.request_raw('GET', f'/api/v2/multimodal/custom/jobs/{urllib.parse.quote(str(jid))}/outputs.zip', timeout=90)
+        zp = od / f'{jid}_outputs.zip'
+        zp.write_bytes(zraw)
+        saved_zip = str(zp)
+
+    if args.json:
+        _emit({**res, 'saved_outputs_zip': saved_zip}, True)
+        return 0 if res.get('status') != 'failed' else 2
+
+    print(f"[CUSTOM RUN {str(res.get('status')).upper()}] job_id={jid} | device={res.get('device')} | elapsed={res.get('elapsed_seconds')}s")
+    print(f"  Modalities : {res.get('detected_modalities')}")
+    print(f"  Eval       : {json.dumps(res.get('eval_metrics') or {}, ensure_ascii=False)}")
+    if res.get('error'):
+        print(f"  Error      : {res.get('error')}")
+    if saved_zip:
+        print(f'  Outputs    : {saved_zip}')
+    return 0 if res.get('status') != 'failed' else 2
+
+
 # =============================================================================
 # CLI Parser
 # =============================================================================
@@ -1851,7 +1941,7 @@ def cmd_download_template(client: SynriseClient, args: argparse.Namespace) -> in
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog='synrise-tfus',
-        description='Synrise tFUS Workbench v3.1 Lightweight CLI (Remote GPU Inference, Phased-Array, k-Wave & Model Eval)',
+        description='Synrise tFUS Workbench v3.4 Lightweight CLI (29 Subcommands: Remote GPU Planning, Multimodal Training, Custom Code/Dataset Runner & Hardware Loop)',
     )
     ap.add_argument('--version', action='version', version=f'synrise-tfus {__version__}')
     ap.add_argument('--server', default=None, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
@@ -1881,7 +1971,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_out = sub.add_parser('logout', parents=[sub_common], help='Revoke session and delete local cookie cache')
     p_out.set_defaults(func=cmd_logout)
 
-    p_st = sub.add_parser('status', parents=[sub_common], help='Show Workbench health, 35/35 CI status, and v3.0 physics-exact benchmarks')
+    p_st = sub.add_parser('status', parents=[sub_common], help='Show Workbench health, 54/54 CI status, and v3.2 physics-exact benchmarks')
     p_st.set_defaults(func=cmd_status)
 
     p_dcm = sub.add_parser('dicom-ingest', parents=[sub_common], help='Upload hospital DICOM .zip (or --sample) for server-side PHI de-id')
@@ -2081,6 +2171,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_dt = sub.add_parser('download-template', parents=[sub_common], help='Download official model submission template .zip (tfus-io-v2)')
     p_dt.add_argument('--out', default='tfus-model-submission-template.zip', help='Output .zip path')
     p_dt.set_defaults(func=cmd_download_template)
+
+    # v3.4 Sandboxed Custom Multimodal Dataset + Model Code/Weights GPU Runner
+    p_rc = sub.add_parser('run-custom', parents=[sub_common], help='Upload local multimodal dataset + model code/weights (.py/.zip/.ts/.pt) to run & auto-evaluate on server GPU')
+    p_rc.add_argument('action', choices=['start', 'list', 'status'])
+    p_rc.add_argument('--dataset', default='', help='Local multimodal dataset (.npz, .zip, or folder with CT/MRI/EEG/fMRI/Thermal/GT)')
+    p_rc.add_argument('--model', default='', help='Local model code directory, .zip (infer.py/train.py + weights), or standalone TorchScript (.ts/.pt)')
+    p_rc.add_argument('--entry', default='', help='Optional entry script name (default auto-detects infer.py / train.py)')
+    p_rc.add_argument('--allow-noncommercial-research', action='store_true', help='Explicitly mark isolated NC research run')
+    p_rc.add_argument('--timeout-s', type=int, default=120)
+    p_rc.add_argument('--job-id', default='', help='Job ID for `run-custom status`')
+    p_rc.add_argument('--wait', action='store_true', help='Wait for GPU execution and print quantitative evaluation metrics')
+    p_rc.add_argument('--out-dir', default='', help='Download outputs.zip (predictions.npz, metrics.json, run.log) locally')
+    p_rc.set_defaults(func=cmd_run_custom)
 
     return ap
 

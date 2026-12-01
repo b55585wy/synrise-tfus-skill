@@ -1,7 +1,7 @@
 ---
 name: synrise-tfus
 description: >
-  Operate the Synrise tFUS Clinical & Simulation Workbench (v3.3+) via its lightweight HTTPS CLI.
+  Operate the Synrise tFUS Clinical & Simulation Workbench (v3.4+) via its lightweight HTTPS CLI.
   Use when the user asks to run transcranial focused ultrasound (tFUS) acoustic simulation,
   de-identify hospital skull CT DICOMs, run MRI-to-sCT cross-modal synthesis & OOD checks,
   screen single/batch skull acoustic windows, run 3D Bioheat & FDA safety optimization,
@@ -9,8 +9,9 @@ description: >
   optimize 64/128/256-ch phased arrays & export FPGA/Verasonics/Sonic TPO hardware protocols,
   close the water-tank hydrophone calibration loop, launch managed PyTorch GPU multimodal training
   (MRI->sCT, 3D acoustic fusion, neuromodulation response), analyze non-acoustic multimodal signals
-  (EEG/LFP PSD, fMRI BOLD alignment, IR thermography vs Bioheat, CT-MRI alignment), compile datasets,
-  sync MLflow, submit FP16 models, or export IEC 62304 SaMD DHF bundles.
+  (EEG/LFP PSD, fMRI BOLD alignment, IR thermography vs Bioheat, CT-MRI alignment), validate local
+  datasets or model packages, upload custom multimodal datasets + model code/weights to run & auto-evaluate
+  on remote GPU (`run-custom`), compile datasets, sync MLflow, submit FP16 models, or export IEC 62304 SaMD DHF bundles.
 ---
 
 # Synrise tFUS Workbench Skill (`synrise-tfus`)
@@ -102,6 +103,15 @@ python <cli> validate-model --path ./my_model_bundle.zip --json
 
 # Download official compliant skeleton template
 python <cli> download-template --out ./tfus-model-submission-template.zip
+
+# Upload your OWN local multimodal dataset + model code/weights to run & auto-evaluate on server GPU (v3.4)
+python <cli> run-custom start \
+  --dataset ./my_multimodal_dataset_dir \
+  --model ./my_model_code_dir \
+  --wait \
+  --out-dir ./custom_run_out \
+  --json
+python <cli> run-custom list
 ```
 Only add `--commit` after validation passes AND the user explicitly confirms publishing/ingesting.
 

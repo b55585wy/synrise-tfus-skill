@@ -4,15 +4,16 @@
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Codex%20%7C%20Claude%20Code%20%7C%20Cursor-22c55e.svg)](skills/synrise-tfus/SKILL.md)
 
-A **zero-heavy-dependency, single-file HTTPS CLI** and **universal Agent Skill (`SKILL.md`)** for operating a **Synrise tFUS Clinical & Simulation Workbench (v3.0+)** via natural language or command line — **no local GPU and no server SSH access required**.
+A **zero-heavy-dependency, single-file HTTPS CLI (29 subcommands, v3.4)** and **universal Agent Skill (`SKILL.md`)** for operating a **Synrise tFUS Clinical & Simulation Workbench (v3.4+)** via natural language or command line — **no local GPU and no server SSH access required**, with **automatic Clash/Mihomo TUN Fake-IP bypass**.
 
-面向经颅聚焦超声（tFUS）**算法研发、声学/硬件工程、临床应用支持（FAE）与注册合规（RA/QA）团队**的轻量 CLI 与通用 Agent Skill 工具包。在普通办公电脑上即可通过 Antigravity / Codex / Claude Code / Cursor 用自然语言调用远端 GPU 集群完成：
+面向经颅聚焦超声（tFUS）**算法研发、多模态实验、声学/硬件工程、临床应用支持（FAE）与注册合规（RA/QA）团队**的轻量 CLI 与通用 Agent Skill 工具包。在普通办公电脑上即可通过 Antigravity / Codex / Claude Code / Cursor 用自然语言调用远端 GPU 集群完成：
 
-- **医院 CT DICOM 脱敏入库**（服务端剥离 PHI 标签 + 回执）
-- **端到端声场规划 + 3D `k-Wave CUDA v1.3` 实时物理验证**
-- **64 / 128 / 256 阵元 GPU 可微相控阵优化**（单/双靶点 + 导出带 SHA-256 校验头的硬件驱动 `.csv`）
-- **AI 模型 FP16 自动压缩打包、`/inspect` 安全预检、MLflow 溯源与排行榜评测**
-- **IEC 62304 / YY/T 0664 SaMD DHF 合规包导出与本地 SHA-256 全量核验**
+- **自定义多模态数据集 + 模型代码/权重远端 GPU 沙箱实跑与自动定量评测（v3.4 `run-custom`）**：上传本地多模态文件夹/`.zip`/`.npz`（CT + MRI + 声场真值 + EEG/fMRI/热像 CSV）与模型代码包（`infer.py`/`train.py` + 权重）或独立 TorchScript（`.ts`/`.pt`），经 AST 安全门禁与商业合规隔离检查后在远端 Blackwell GPU 自动执行并下载 `outputs.zip`
+- **本地数据集与模型规范检验（`validate-dataset` / `validate-model` / `download-template`）**：一键校验字段、商业许可、`infer.py` 语法与 `tfus-io-v2` 评测规范
+- **多模态深度学习训练与非声学信号对齐分析（`train` / `signal-analyze` / `mri-sct`）**：托管式 PyTorch GPU 训练（MRI→sCT、多模态声场融合、神经调控响应）及 EEG/LFP、fMRI BOLD、红外测温、CT-MRI 配准分析
+- **医院 CT DICOM 脱敏入库、端到端声场规划与 3D `k-Wave CUDA v1.3` 实时物理验证（外中心 `-6 dB` 焦偏 1.58 mm / Dice 0.9108）**
+- **64 / 128 / 256 阵元 GPU 可微相控阵优化、多厂商硬件协议导出（FPGA / Verasonics / Sonic TPO）与水听器实测校准闭环**
+- **AI 模型 FP16 自动压缩打包、`/inspect` 安全预检、MLflow 溯源、排行榜评测与 IEC 62304 / YY/T 0664 SaMD DHF 合规包导出**
 
 > **适用范围说明**：本工具包面向研发、声学与技术支持团队；医院临床医生请直接使用 Workbench 网页端进行交互式 3D 规划与签核。
 
