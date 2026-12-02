@@ -35,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.4.1'
+__version__ = '3.4.2'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -320,21 +320,33 @@ class SynriseClient:
         self.no_proxy = bool(no_proxy) if no_proxy is not None else (
             _env_truthy('SYNRISE_TFUS_NO_PROXY') or bool(self.cfg.get('no_proxy', False)) or bool(self.connect_host)
         )
-        self.insecure = bool(insecure) if insecure is not None else (
-            _env_truthy('SYNRISE_TFUS_INSECURE') or bool(self.cfg.get('insecure', False))
-        )
+        # Never inherit persisted insecure=True silently; only explicit --insecure flag or env per invocation
+        self.insecure = bool(insecure) if insecure is not None else _env_truthy('SYNRISE_TFUS_INSECURE')
         self.token = token or os.environ.get('SYNRISE_TFUS_TOKEN') or ''
         self.csrf_token = str(self.cfg.get('csrf_token') or '')
+        self._origin = self._norm_origin(self.server)
         self.cookies: dict[str, str] = {}
         if COOKIE_PATH.is_file():
             try:
                 stored = json.loads(COOKIE_PATH.read_text(encoding='utf-8'))
-                if isinstance(stored, dict) and stored.get('server') == self.server:
+                if isinstance(stored, dict) and self._norm_origin(str(stored.get('server') or '')) == self._origin:
                     self.cookies = {str(k): str(v) for k, v in (stored.get('cookies') or {}).items()}
             except Exception:
                 self.cookies = {}
 
-        handlers: list[Any] = []
+        class _NoCrossOriginRedirect(urllib.request.HTTPRedirectHandler):
+            def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+                self._expected_origin = expected_origin
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                target = urllib.parse.urljoin(req.full_url, newurl)
+                if SynriseClient._norm_origin(target) != self._expected_origin:
+                    raise urllib.error.HTTPError(
+                        req.full_url, code, f'Blocked cross-origin redirect to {target}', headers, fp,
+                    )
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        handlers: list[Any] = [_NoCrossOriginRedirect(self._origin)]
         if self.no_proxy or self.connect_host:
             handlers.append(urllib.request.ProxyHandler({}))
         ctx = ssl._create_unverified_context() if self.insecure else ssl.create_default_context()
@@ -343,6 +355,14 @@ class SynriseClient:
         else:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self.opener = urllib.request.build_opener(*handlers)
+
+    @staticmethod
+    def _norm_origin(url: str) -> tuple[str, str, int]:
+        u = urllib.parse.urlparse(url)
+        scheme = (u.scheme or 'https').lower()
+        host = (u.hostname or '').lower()
+        port = u.port or (443 if scheme == 'https' else 80)
+        return (scheme, host, port)
 
     def _absorb_set_cookies(self, msg_headers: Any) -> None:
         raw_list = msg_headers.get_all('Set-Cookie') if hasattr(msg_headers, 'get_all') else []
@@ -377,7 +397,7 @@ class SynriseClient:
         elif not self._explicit_connect_host and 'connect_host' in self.cfg and not os.environ.get('SYNRISE_TFUS_CONNECT_HOST'):
             pass
         self.cfg['no_proxy'] = self.no_proxy
-        self.cfg['insecure'] = self.insecure
+        self.cfg.pop('insecure', None)  # Never persist TLS verification bypass
         if self.csrf_token:
             self.cfg['csrf_token'] = self.csrf_token
         if username is not None:
@@ -404,13 +424,18 @@ class SynriseClient:
         elif content_type:
             headers['Content-Type'] = content_type
 
-        if self.token:
-            headers['Authorization'] = f'Bearer {self.token}'
-        else:
-            if self.cookies and url.startswith(self.server):
-                headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
-            if method.upper() not in ('GET', 'HEAD', 'OPTIONS') and self.csrf_token:
-                headers[CSRF_HEADER] = self.csrf_token
+        same_origin = self._norm_origin(url) == self._origin
+        target_scheme, target_host, _ = self._norm_origin(url)
+        if same_origin and (self.token or self.cookies) and target_scheme != 'https' and target_host not in ('127.0.0.1', 'localhost'):
+            raise SystemExit(f'[SECURITY BLOCK] Refusing to send credentials over plaintext HTTP: {url}')
+        if same_origin:
+            if self.token:
+                headers['Authorization'] = f'Bearer {self.token}'
+            else:
+                if self.cookies:
+                    headers['Cookie'] = '; '.join(f'{k}={v}' for k, v in self.cookies.items())
+                if method.upper() not in ('GET', 'HEAD', 'OPTIONS') and self.csrf_token:
+                    headers[CSRF_HEADER] = self.csrf_token
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
@@ -1116,21 +1141,24 @@ def cmd_submit_model(client: SynriseClient, args: argparse.Namespace) -> int:
 def cmd_samd_export(client: SynriseClient, args: argparse.Namespace) -> int:
     _, _, raw = client.request_raw('GET', '/api/v2/clinical/samd/dhf-bundle.zip', timeout=90)
     out_p = Path(args.out)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_bytes(raw)
 
     verified = 0
     mismatches: list[str] = []
+    missing_entries: list[str] = []
     files_list: list[str] = []
+    manifest_present = False
     with zipfile.ZipFile(io.BytesIO(raw), 'r') as zf:
         files_list = zf.namelist()
         if 'MANIFEST_SHA256.json' in files_list:
+            manifest_present = True
             man = json.loads(zf.read('MANIFEST_SHA256.json').decode('utf-8'))
             entries = man.get('files') or man.get('sha256') or {}
             if isinstance(entries, dict):
                 for fname, expected in entries.items():
                     exp_hex = expected.get('sha256') if isinstance(expected, dict) else str(expected)
-                    if fname in files_list:
+                    if fname not in files_list:
+                        missing_entries.append(fname)
+                    else:
                         actual = hashlib.sha256(zf.read(fname)).hexdigest()
                         if actual.lower() == exp_hex.lower():
                             verified += 1
@@ -1140,30 +1168,41 @@ def cmd_samd_export(client: SynriseClient, args: argparse.Namespace) -> int:
                 for item in entries:
                     fname = item.get('file') or item.get('filename') or item.get('name')
                     exp_hex = str(item.get('sha256') or '')
-                    if fname and fname in files_list:
-                        actual = hashlib.sha256(zf.read(fname)).hexdigest()
-                        if actual.lower() == exp_hex.lower():
-                            verified += 1
+                    if fname:
+                        if fname not in files_list:
+                            missing_entries.append(fname)
                         else:
-                            mismatches.append(fname)
+                            actual = hashlib.sha256(zf.read(fname)).hexdigest()
+                            if actual.lower() == exp_hex.lower():
+                                verified += 1
+                            else:
+                                mismatches.append(fname)
+
+    ok = manifest_present and verified > 0 and len(mismatches) == 0 and len(missing_entries) == 0
+    if ok:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(raw)
 
     out = {
-        'ok': len(mismatches) == 0,
-        'path': str(out_p),
+        'ok': ok,
+        'path': str(out_p) if ok else '',
         'bytes': len(raw),
         'file_count': len(files_list),
         'files': files_list,
+        'manifest_present': manifest_present,
         'sha256_verified': verified,
         'mismatches': mismatches,
+        'missing_entries': missing_entries,
     }
     if args.json:
         _emit(out, True)
     else:
-        print(f"[SAMD DHF SAVED] {out_p} ({len(raw)/1024:.1f} KB, {len(files_list)} files)")
-        print(f"  SHA-256 Check : {verified} files verified, {len(mismatches)} mismatches")
+        tag = 'SAMD DHF SAVED' if ok else 'SAMD DHF VERIFICATION FAILED'
+        print(f"[{tag}] {out_p if ok else '(not saved)'} ({len(raw)/1024:.1f} KB, {len(files_list)} files)")
+        print(f"  SHA-256 Check : manifest={manifest_present}, verified={verified}, mismatches={len(mismatches)}, missing={len(missing_entries)}")
         for f in files_list:
             print(f'    - {f}')
-    return 0 if not mismatches else 2
+    return 0 if ok else 2
 
 
 def cmd_hardware_export(client: SynriseClient, args: argparse.Namespace) -> int:
