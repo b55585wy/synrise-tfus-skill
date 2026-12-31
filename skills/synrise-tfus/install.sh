@@ -14,6 +14,8 @@ for dst in "${TARGETS[@]}"; do
   cp -f "${SRC_DIR}/SKILL.md" "${dst}/SKILL.md"
   cp -f "${SRC_DIR}/README.md" "${dst}/README.md"
   cp -f "${SRC_DIR}/scripts/synrise_tfus_cli.py" "${dst}/scripts/synrise_tfus_cli.py"
+  cp -f "${SRC_DIR}/scripts/update_skill.py" "${dst}/scripts/update_skill.py"
+  cp -f "${SRC_DIR}/release.json" "${dst}/release.json"
   chmod +x "${dst}/scripts/synrise_tfus_cli.py"
   echo "[OK] Installed Agent Skill -> ${dst}"
 done

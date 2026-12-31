@@ -1,4 +1,6 @@
-# Synrise tFUS Agent Skill（`synrise-tfus` v3.1）团队使用指南
+# Synrise tFUS Agent Skill 团队使用指南
+
+日常研发复核请先看[新版安装与更新说明](../README.md)和[进度、模型对照与交接命令](../skills/synrise-tfus/SKILL.md)。下文介绍原有 HTTPS 工作台。
 
 > 一句话定位：**给公司内部研发、声学物理和临床技术支持团队在自己电脑上用的工具包，不是给医院临床医生直接用的。**
 

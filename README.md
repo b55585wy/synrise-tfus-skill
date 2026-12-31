@@ -1,10 +1,20 @@
 # Synrise tFUS Agent Skill & Lightweight CLI (`synrise-tfus`)
 
+## 从一句话开始
+
+安装后在新会话里说“用 synrise-tfus 查当前训练进度，分开列出本机、服务器和未接入项目”。也可以问“新模型在哪些条件下退步了”或“把这个异常声场保存成同事能重新打开的视图”。Skill 会按任务选择命令。
+
+**已安装 3.4.x 的用户需要先更新一次。** 在已有仓库目录执行 `git pull --ff-only`，再运行下方对应的安装脚本。新版 Skill 在每次新任务开始时检查 GitHub 正式发布，有新版本时下载并核对发布清单及四个受管文件的 SHA-256。更新成功后重新读入说明。直接执行普通 CLI 命令不会自动下载代码。断网沿用本机版本，检测到本地修改时跳过覆盖。设置环境变量 `SYNRISE_TFUS_AUTO_UPDATE=0` 可关闭这项检查。更新不涉及登录信息、工作站配置或实验数据。
+
+**检查研发权限**　运行 `synrise-tfus research check`。公共安装包只提供调用入口，单独的研发复核客户端由所在团队配置。未接入时仍可使用原有 HTTPS 工作台。研发接入不授予计算资源或数据权限。
+
+[研发客户端配置与更新说明](skills/synrise-tfus/README.md) · [复核命令与交接](skills/synrise-tfus/SKILL.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Antigravity%20%7C%20Codex%20%7C%20Claude%20Code%20%7C%20Cursor-22c55e.svg)](skills/synrise-tfus/SKILL.md)
 
-A **zero-heavy-dependency, single-file HTTPS CLI (29 subcommands, v3.4)** and **universal Agent Skill (`SKILL.md`)** for operating a **Synrise tFUS Clinical & Simulation Workbench (v3.4+)** via natural language or command line — **no local GPU and no server SSH access required**, with **automatic Clash/Mihomo TUN Fake-IP bypass**.
+A **zero-heavy-dependency, single-file HTTPS CLI (v3.5)** and **universal Agent Skill (`SKILL.md`)** for operating a **Synrise tFUS Clinical & Simulation Workbench (v3.4+)** via natural language or command line — **no local GPU and no server SSH access required**, with **automatic Clash/Mihomo TUN Fake-IP bypass**.
 
 面向经颅聚焦超声（tFUS）**算法研发、多模态实验、声学/硬件工程、临床应用支持（FAE）与注册合规（RA/QA）团队**的轻量 CLI 与通用 Agent Skill 工具包。在普通办公电脑上即可通过 Antigravity / Codex / Claude Code / Cursor 用自然语言调用远端 GPU 集群完成：
 

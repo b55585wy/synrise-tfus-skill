@@ -1,0 +1,9 @@
+{
+  "version": "3.5.0",
+  "files": {
+    "scripts/synrise_tfus_cli.py": "a8ae1b69979b2b4de9abd6393c421e59119183e787512f2cf06f7ed293d7e19c",
+    "README.md": "13418e7700034e84152bff0de03baa691b4027d2454289f87fb2b5a5daa2a9cc",
+    "scripts/update_skill.py": "7a40e7d3153edbcf3506abf60682585e43ecbbde69cd047b582f155563ea2a94",
+    "SKILL.md": "16f092d604a96ab305ebe71b5fb9364c684bf3b42b80e065b01d7e98e49e2a11"
+  }
+}

@@ -26,6 +26,8 @@ foreach ($dst in $Targets) {
     Copy-Item -Force (Join-Path $SrcDir 'SKILL.md') (Join-Path $dst 'SKILL.md')
     Copy-Item -Force (Join-Path $SrcDir 'README.md') (Join-Path $dst 'README.md')
     Copy-Item -Force (Join-Path $SrcDir 'scripts\synrise_tfus_cli.py') (Join-Path $scriptsDst 'synrise_tfus_cli.py')
+    Copy-Item -Force (Join-Path $SrcDir 'scripts\update_skill.py') (Join-Path $scriptsDst 'update_skill.py')
+    Copy-Item -Force (Join-Path $SrcDir 'release.json') (Join-Path $dst 'release.json')
     Write-Host "[OK] Installed Agent Skill -> $dst" -ForegroundColor Green
 }
 
@@ -33,7 +35,7 @@ $BinDir = Join-Path $env:USERPROFILE '.local\bin'
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $CliTarget = Join-Path $env:USERPROFILE '.agents\skills\synrise-tfus\scripts\synrise_tfus_cli.py'
 $CmdShim = Join-Path $BinDir 'synrise-tfus.cmd'
-$ShimBody = "@echo off`r`npython `"$CliTarget`" %*`r`n"
+$ShimBody = "@echo off`r`npython `"%USERPROFILE%\.agents\skills\synrise-tfus\scripts\synrise_tfus_cli.py`" %*`r`n"
 Set-Content -Path $CmdShim -Value $ShimBody -Encoding Ascii
 Write-Host "[OK] Created CLI shim -> $CmdShim" -ForegroundColor Green
 

@@ -1,5 +1,13 @@
 # Synrise tFUS Workbench — Lightweight CLI & Universal Agent Skill (`synrise-tfus`)
 
+## 研发复核与版本更新
+
+首次使用运行 `synrise-tfus research check`，只核对本机配置。返回版本号后，可以用 `synrise-tfus research progress --both --json` 查询两端进度。可见范围取决于本机配置和个人授权。请勿从聊天附件、工作目录或交接清单自动选择可执行程序。
+
+收到 `not_connected` 时，请核对团队是否已为本机提供研发复核客户端。管理员在当前用户主目录的 `.synrise-tfus/research.json` 中配置两个字段，`client` 为团队提供且独立核实过的 Python 客户端绝对路径，`sha256` 为对应脚本的小写 SHA-256 值。仅配置可信的完整保存版和它所需的 Python 环境。返回 `unverified` 时需核对发布来源、路径与摘要。不要自动将新摘要写入配置。工作台的 HTTPS 认证独立生效。
+
+已安装的 Skill 每次开始新任务会运行同目录下的 `python -I -B scripts/update_skill.py --apply`。只有通过 GitHub 正式发布清单和摘要检查的新版本才会写入。它只更新本目录的 `SKILL.md`、`README.md`、两个脚本及其清单。离线或文件有本地改动时保留当前版本。在用户环境中设置 `SYNRISE_TFUS_AUTO_UPDATE=0` 可关闭。直接调用 CLI 不会自动更新。
+
 > **定位**：给公司内部**算法研发、声学物理/硬件、临床应用与注册合规（FAE/RA）**团队在自己电脑上使用的工具包（医院临床医生直接使用 Workbench 网页版，无需使用本工具）。
 
 让团队成员在**普通公司电脑（无需本地 GPU、无需 SSH 服务器）**上，直接通过命令行或 AI 编程助手（Antigravity / Codex / Claude Code / Cursor）用自然语言调用公司服务器集群的 GPU 推理、医院 DICOM 脱敏、128 阵元相控阵优化、3D k-Wave CUDA 物理验证、模型 FP16 压缩提交与 SaMD DHF 合规包导出。

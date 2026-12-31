@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Synrise tFUS Workbench Lightweight CLI (v3.4) — Single-File Zero-Heavy-Dependency Client.
+"""Synrise tFUS Workbench Lightweight CLI (v3.5) — Single-File Zero-Heavy-Dependency Client.
 
 Designed for both human R&D engineers and AI Coding Agents (Antigravity / Codex / Claude Code / Cursor).
 Connects to Synrise tFUS Workbench over HTTPS (cookie session + X-TFUS-CSRF or Bearer PAT)
 to run remote GPU acoustic simulation, hospital DICOM PHI de-identification, 128-ch phased-array
 inverse optimization, live 3D k-Wave CUDA verification, FP16 model submission, and SaMD DHF export.
 
-No SSH access or local GPU required. Only Python 3.9+ stdlib is needed (numpy optional for submit-model).
+The HTTPS client does not need SSH or a local GPU. Research commands use a separately provisioned client. Only Python 3.9+ stdlib is needed (numpy optional for submit-model).
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-__version__ = '3.4.2'
+__version__ = '3.5.0'
 
 DEFAULT_SERVER = 'https://tfus.synrise-tech.com'
 STATE_DIR = Path(os.environ.get('SYNRISE_TFUS_HOME') or (Path.home() / '.synrise-tfus'))
@@ -70,6 +70,20 @@ def _save_config(cfg: dict[str, Any]) -> None:
             os.chmod(CONFIG_PATH, 0o600)
         except OSError:
             pass
+
+
+def _restore_session_cache(previous: dict[Path, bytes | None]) -> None:
+    failed = False
+    for path, contents in previous.items():
+        try:
+            if contents is None:
+                path.unlink(missing_ok=True)
+            elif not path.is_file() or path.read_bytes() != contents:
+                path.write_bytes(contents)
+        except OSError:
+            failed = True
+    if failed:
+        raise OSError('[CACHE ERROR] Could not fully restore the previous session cache after a failed save.')
 
 
 def _env_truthy(name: str) -> bool:
@@ -382,27 +396,34 @@ class SynriseClient:
 
     def _save_session(self, *, username: str | None = None) -> None:
         _ensure_state_dir()
-        COOKIE_PATH.write_text(
-            json.dumps({'server': self.server, 'cookies': self.cookies}, indent=2, ensure_ascii=False),
-            encoding='utf-8',
-        )
-        if os.name != 'nt':
-            try:
-                os.chmod(COOKIE_PATH, 0o600)
-            except OSError:
-                pass
-        self.cfg['server'] = self.server
+        previous = {path: path.read_bytes() if path.exists() else None
+                    for path in (COOKIE_PATH, CONFIG_PATH)}
+        cfg = dict(self.cfg)
+        cfg['server'] = self.server
         if self._explicit_connect_host and self.connect_host:
-            self.cfg['connect_host'] = self.connect_host
-        elif not self._explicit_connect_host and 'connect_host' in self.cfg and not os.environ.get('SYNRISE_TFUS_CONNECT_HOST'):
-            pass
-        self.cfg['no_proxy'] = self.no_proxy
-        self.cfg.pop('insecure', None)  # Never persist TLS verification bypass
+            cfg['connect_host'] = self.connect_host
+        cfg['no_proxy'] = self.no_proxy
+        cfg.pop('insecure', None)  # Never persist TLS verification bypass
         if self.csrf_token:
-            self.cfg['csrf_token'] = self.csrf_token
+            cfg['csrf_token'] = self.csrf_token
         if username is not None:
-            self.cfg['username'] = username
-        _save_config(self.cfg)
+            cfg['username'] = username
+        try:
+            COOKIE_PATH.write_text(
+                json.dumps({'server': self.server, 'cookies': self.cookies}, indent=2, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            if os.name != 'nt':
+                try:
+                    os.chmod(COOKIE_PATH, 0o600)
+                except OSError:
+                    pass
+            _save_config(cfg)
+        except BaseException:
+            _restore_session_cache(previous)
+            raise
+        self.cfg.clear()
+        self.cfg.update(cfg)
 
     def request_raw(
         self,
@@ -511,19 +532,32 @@ class SynriseClient:
             raise SystemExit(f'[PARSE ERROR] Expected JSON from {path}: {exc} | raw={body[:200]!r}')
 
     def login(self, username: str, password: str) -> dict[str, Any]:
-        _, _, body = self.request_raw(
-            'POST',
-            '/api/v1/accounts/login',
-            json_body={'username': username, 'password': password},
-            timeout=30,
-            skip_auth_retry=True,
-        )
-        doc = json.loads(body.decode('utf-8'))
-        csrf = doc.get('csrf_token') or (doc.get('session') or {}).get('csrf_token') or ''
-        if csrf:
+        scheme, host, _ = self._origin
+        if scheme != 'https' and host not in ('127.0.0.1', 'localhost'):
+            raise SystemExit('[SECURITY BLOCK] Refusing password login over plaintext HTTP.')
+        previous = self.token, self.cookies, self.csrf_token
+        # A stale identity must not prevent the password login that replaces it.
+        self.token, self.cookies, self.csrf_token = '', {}, ''
+        try:
+            _, _, body = self.request_raw(
+                'POST',
+                '/api/v1/accounts/login',
+                json_body={'username': username, 'password': password},
+                timeout=30,
+                skip_auth_retry=True,
+            )
+            doc = json.loads(body.decode('utf-8'))
+            if not isinstance(doc, dict):
+                raise SystemExit('[AUTH ERROR] Invalid password-login response.')
+            csrf = doc.get('csrf_token') or (doc.get('session') or {}).get('csrf_token') or ''
+            if not csrf or not self.cookies.get('tfus_account_session'):
+                raise SystemExit('[AUTH ERROR] Login response is missing the session cookie or CSRF token.')
             self.csrf_token = str(csrf)
-        self._save_session(username=(doc.get('user') or {}).get('username') or username)
-        return doc
+            self._save_session(username=(doc.get('user') or {}).get('username') or username)
+            return doc
+        except BaseException:
+            self.token, self.cookies, self.csrf_token = previous
+            raise
 
     def logout(self) -> dict[str, Any]:
         try:
@@ -1988,10 +2022,68 @@ def cmd_run_custom(client: SynriseClient, args: argparse.Namespace) -> int:
 # CLI Parser
 # =============================================================================
 
+RESEARCH_ACTIONS = (
+    'check', 'progress', 'gpu', 'activity', 'workspace', 'studies', 'status',
+    'compare', 'repeats', 'variants', 'angles', 'criteria', 'pair', 'field',
+    'probe', 'sweep', 'recheck', 'explain', 'handoff', 'verify', 'open',
+)
+
+
+def research_client() -> Path:
+    """Only a user-provisioned client may execute. Never search the project or PATH."""
+    binding = Path.home() / '.synrise-tfus' / 'research.json'
+    if not binding.exists():
+        raise FileNotFoundError
+    if binding.resolve(strict=True) != binding or not binding.is_file():
+        raise ValueError
+    with binding.open('rb') as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError
+    config = json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(config, dict) or set(config) != {'client', 'sha256'}:
+        raise ValueError
+    client = Path(config['client'])
+    if not client.is_absolute() or client.suffix != '.py' or str(client).startswith(('\\\\', '//')):
+        raise ValueError
+    if not client.is_file() or client.resolve(strict=True) != client:
+        raise ValueError
+    with client.open('rb') as stream:
+        code = stream.read(1024 * 1024 + 1)
+    if not 0 < len(code) <= 1024 * 1024 or hashlib.sha256(code).hexdigest() != config['sha256']:
+        raise ValueError
+    return client
+
+
+def research_command(args: argparse.Namespace) -> int:
+    if args.action == 'check' and args.options not in ([], ['--json']):
+        print('Use research check [--json].', file=sys.stderr)
+        return 2
+    if args.local and '--both' in args.options:
+        print('Choose --local or --both.', file=sys.stderr)
+        return 2
+    try:
+        client = research_client()
+    except FileNotFoundError:
+        print(json.dumps(dict(state='not_connected', complete=False,
+                              reason='No approved research client configured.')))
+        return 2
+    except (OSError, ValueError, TypeError, RuntimeError):
+        print(json.dumps(dict(state='unverified', complete=False,
+                              reason='Check the installed research client and its approved digest.')))
+        return 2
+    options = [args.action, *args.options] if args.action != 'check' else ['--version', '--json']
+    if args.local:
+        options.insert(0, '--local')
+    command = [sys.executable, '-E', '-s', '-B', '-X', 'utf8', str(client), *options]
+    # Inherit stdout and status, including partial observations on exit code 2.
+    return subprocess.call(command, env=dict(os.environ, TFUS_REVIEW_EXPECT_SAVED='1'))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog='synrise-tfus',
-        description='Synrise tFUS Workbench v3.4 Lightweight CLI (29 Subcommands: Remote GPU Planning, Multimodal Training, Custom Code/Dataset Runner & Hardware Loop)',
+        description='Synrise tFUS Workbench and research review CLI',
     )
     ap.add_argument('--version', action='version', version=f'synrise-tfus {__version__}')
     ap.add_argument('--server', default=None, help=f'Workbench base URL (default: cached or {DEFAULT_SERVER})')
@@ -2009,6 +2101,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub_common.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='Output machine-readable JSON')
 
     sub = ap.add_subparsers(dest='command', required=True)
+    research = sub.add_parser('research', help='Query an approved research workspace or reopen a view')
+    research.add_argument('--local', action='store_true', help='Only read workstation records')
+    research.add_argument('action', choices=RESEARCH_ACTIONS)
+    research.add_argument('options', nargs=argparse.REMAINDER, help='Review client arguments')
 
     p_login = sub.add_parser('login', parents=[sub_common], help='Authenticate and store session cookie + CSRF token locally')
     p_login.add_argument('--username', default='', help='Workbench username (or env SYNRISE_TFUS_USER)')
@@ -2242,6 +2338,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.command == 'research':
+        return research_command(args)
     client = SynriseClient(
         server=args.server,
         connect_host=args.connect_host,

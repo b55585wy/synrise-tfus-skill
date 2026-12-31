@@ -1,22 +1,53 @@
 ---
 name: synrise-tfus
-description: >
-  Operate the Synrise tFUS Clinical & Simulation Workbench (v3.4+) via its lightweight HTTPS CLI.
-  Use when the user asks to run transcranial focused ultrasound (tFUS) acoustic simulation,
-  de-identify hospital skull CT DICOMs, run MRI-to-sCT cross-modal synthesis & OOD checks,
-  screen single/batch skull acoustic windows, run 3D Bioheat & FDA safety optimization,
-  export surgical neuronavigation files (Slicer/Brainsight/StealthStation/Brainlab),
-  optimize 64/128/256-ch phased arrays & export FPGA/Verasonics/Sonic TPO hardware protocols,
-  close the water-tank hydrophone calibration loop, launch managed PyTorch GPU multimodal training
-  (MRI->sCT, 3D acoustic fusion, neuromodulation response), analyze non-acoustic multimodal signals
-  (EEG/LFP PSD, fMRI BOLD alignment, IR thermography vs Bioheat, CT-MRI alignment), validate local
-  datasets or model packages, upload custom multimodal datasets + model code/weights to run & auto-evaluate
-  on remote GPU (`run-custom`), compile datasets, sync MLflow, submit FP16 models, or export IEC 62304 SaMD DHF bundles.
+description: >-
+  通过 Synrise tFUS 工作台查项目三或其他超声仿真研发任务、训练和 GPU 进度、历史版本、DeepTFUS 模型适用范围、三维声场、双网格、异常复核与同事交接。收到任务书需核实现有结果、查实验编号或打开研发网页时使用。
+  Also use for Synrise workbench simulation, CT/DICOM, MRI to sCT, phased arrays, hydrophone calibration, bioheat, multimodal training and analysis, model and dataset validation, leaderboard submissions, MLflow and exports.
 ---
 
-# Synrise tFUS Workbench Skill (`synrise-tfus`)
+# Synrise tFUS 研发与仿真
 
-Use this skill to control Synrise's remote GPU tFUS Workbench (`https://tfus.synrise-tech.com` by default) from any developer laptop via natural language — **no local GPU or SSH access required**.
+## 每次调用的第一步
+
+每次用户调用本 Skill 开始一项任务时，先以本文件所在目录为基准运行一次 `python -I -B scripts/update_skill.py --apply`（macOS/Linux 可用 python3）。使用绝对脚本路径，不改变用户的工作目录。用户明确要求离线或不更新时跳过。单次任务中的后续命令不重复检查。
+
+- 若返回 `updated`，重新读取本目录的 SKILL.md 并使用更新后的脚本继续原任务。本次不再检查更新。
+- `offline`、`rejected`、`disabled`、`checkout` 或 `read_only` 时保留当前版本。离线时不要声称已经是最新版。遇到 `modified` 时保留本地改动并提示，勿强制覆盖。
+- `busy` 时等另一个更新结束再核对。遇到 `verify_install` 时停止使用可能不完整的安装，请求从正式发布恢复。不向更新服务发送工作台凭据或任务内容。
+
+## 先判断用户要复核已有工作，还是发起新任务
+
+问“现在跑到哪了”“模型能换吗”“打开这个声场”“把视图交给同事”，直接执行下面的复核流程。收到计划书时先提取项目、实验编号、对照、验收条件、交付物及盲评限制，区分计划和已有证据。仅凭任务书不提交训练、仿真或数据。用户只要求解读文档时无需联网。
+
+以下命令以本 Skill 同目录的 `scripts/synrise_tfus_cli.py` 为准。用 Python 逐参数运行，文中的 `synrise-tfus` 是它的快捷方式。先用 `--version` 确认调用了当前安装版本。旧快捷方式缺少 `research` 时直接使用本 Skill 内的脚本。
+
+### 查进度、找证据、复开视图
+
+先运行 `synrise-tfus research check`。它只核对已配置的本机复核客户端，成功也不能据此声称服务器在线。返回 `not_connected` 就说明尚未接入。返回 `unverified` 则停止使用该入口，说明客户端或配置需要核对。不要搜索任意磁盘、猜登录方式、用个人链接或把能力缺失当作零任务。查看 [接入说明](README.md)。
+
+| 用户的问题 | 接入后自动执行 | 回答要点 |
+|---|---|---|
+| 现在有哪些任务在跑 | `synrise-tfus research progress --both --json` | 分列本机、服务器。逐项目给出完成数和总数、运行数、未见启动、失败或未知、时间和下一项验收。区分训练完成、评分完成和归档。 |
+| GPU 是我的吗 | `synrise-tfus research gpu --both --json` | 按机器和卡区分本人、其他账号、归属未知。只报告授权信息，CPU 训练另查。 |
+| 这个实验在平台上吗 | `synrise-tfus research workspace "查询词" --kind tasks --json` | 以实际任务编号替换查询词。查模型或数据用 `--kind models` 或 `--kind datasets`。核对 `issues`、`complete`、`next_offset`。 |
+| 打开研发网页 | `synrise-tfus research open --project` | 打开受权的个人页面，保留启动会话。不要把会话地址发给别人。 |
+| 新模型能替代旧模型吗 | `synrise-tfus research studies --json`，再按下节核对 | 说明哪里改善、哪里退步、哪里证据不足，以及对应版本和范围。 |
+| 复开同事给的视图 | `synrise-tfus research verify "view.json" --current --json` | 先核对当前归档。通过后用 `synrise-tfus research open --handoff "view.json"`。 |
+
+- 退出码 2 也要解析可用 JSON。保留 `partial`、`missing`、`unconnected` 和来源时间。只说已接入范围。查不到某项时区分未接入、无权、暂时不可用和已核对但未见运行。不要用过往数字填空。
+- 只查本机归档用 `synrise-tfus research --local studies --json` 等，读取 `data`，标明本机来源。仅查服务器用 `synrise-tfus research progress --activity --json`。每次问最新情况都重新查询。
+- 核对研究、版本、快照和编号。同名结果保留分组。同一训练多个随机种子不增加独立受试者数。盲评只使用获准的输入，禁止提前读取标签或参考结果。
+
+### 证据怎样交给下一位同事
+
+1. 从 `studies` 返回的对照关系选择研究和模型。运行 `synrise-tfus research compare --study STUDY --baseline BASE --candidate NEW --group all --json`。存在重复评分时，再查 `synrise-tfus research repeats --study STUDY --json`。用已核对的实际编号替换占位符。
+2. 按已见或新头模、方向、频率和历史摆位分别说明证据。保留计量单位、分母、差值方向和已有的不确定性。单独报告全场误差、预测峰到仿真峰的距离、仿真峰到目标的距离。不能从单个平均值推断全面替换，也不能把数值仿真说成实测。没有共同标识和坐标定义的研究分开报告。
+3. 交接声场前先查 `synrise-tfus research status --json` 和对应编号。优先用页面的“保存视图”。要交接两场主峰所在的 XZ 切面，可用 `synrise-tfus research handoff --job PRIMARY --against REFERENCE --peak --plane xz --out "view.json"`。按用户实际选择保留取点、视角、参考场与筛选，新建文件，不覆盖旧清单。
+4. 核对新文件后交回路径及独立复开方法。不加 `--current` 仅核文件。当前归档核验失败时说明差异，停止复开。不要自动外发或把自动检查记为同事已试用。
+
+## 原有 HTTPS 工作台
+
+以下流程适用于工作台登录、平台托管作业、已授权的新计算和导出。查询研发复核记录不需要先调用 HTTPS 登录。提交、发布、上传、签核及设备相关操作按用户明确授权的范围执行。
 
 ## CLI Entrypoint
 
